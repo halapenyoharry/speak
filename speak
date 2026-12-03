@@ -350,6 +350,7 @@ load_config() {
   CFG_OPTIMIZER_MODEL=""
   CFG_DAEMON_PROMPT=""
   CFG_WAIT_FOR_KEY="true"
+  CFG_KOKORO_URL=""
   CFG_EMPHASIS=""
   CFG_VIEW=""
   # Per-engine model overrides stored as model_overrides.<engine>=<model>.
@@ -371,6 +372,7 @@ load_config() {
         optimizer_model) CFG_OPTIMIZER_MODEL="$value" ;;
         daemon_prompt|prompt_daemon) CFG_DAEMON_PROMPT="$value" ;;
         wait_for_key|wait) CFG_WAIT_FOR_KEY="$value" ;;
+        kokoro_url|kokoro_host) CFG_KOKORO_URL="$value" ;;
         emphasis) CFG_EMPHASIS="$value" ;;
         view) CFG_VIEW="$value" ;;
         model_overrides.gemini) CFG_MODEL_OVERRIDE_gemini="$value" ;;
@@ -804,6 +806,7 @@ cmd_set() {
     echo "" >&2
     local mdl; mdl="$(resolve_model "$ENGINE" "")"
     echo -e "  model              ${DIM}${mdl:-<engine default>}${RESET}" >&2
+    echo -e "  kokoro_url         ${DIM}${CFG_KOKORO_URL:-<local on-device>}${RESET}" >&2
     echo -e "  optimizer_provider ${DIM}${OPTIMIZER_PROVIDER}${RESET}" >&2
     echo -e "  optimizer_model    ${DIM}${OPTIMIZER_MODEL}${RESET}" >&2
     local dp="${CFG_DAEMON_PROMPT:-true}"
@@ -946,9 +949,31 @@ cmd_set() {
           ;;
       esac
       ;;
+    kokoro_url|kokoro_host)
+      if [[ -z "$value" ]]; then
+        err "Usage: speak set kokoro_url <http://host:port | lumen | local>"
+        exit 1
+      fi
+      case "$(tolower "$value")" in
+        local|off|none|false)
+          delete_config_value "kokoro_url"
+          echo -e "${GREEN}✓${RESET} kokoro_url cleared (${BOLD}local on-device${RESET} Kokoro enabled)" >&2
+          ;;
+        lumen)
+          save_config_value "kokoro_url" "http://192.168.1.3:2480"
+          echo -e "${GREEN}✓${RESET} kokoro_url set to ${BOLD}http://192.168.1.3:2480${RESET} (lumen RTX 3090 over 10GbE, with local fallback)" >&2
+          ;;
+        *)
+          local norm_url="$value"
+          [[ "$norm_url" != http://* && "$norm_url" != https://* ]] && norm_url="http://${norm_url}"
+          save_config_value "kokoro_url" "$norm_url"
+          echo -e "${GREEN}✓${RESET} kokoro_url set to ${BOLD}${norm_url}${RESET} (with automatic local fallback)" >&2
+          ;;
+      esac
+      ;;
     *)
       err "Unknown config key: $key"
-      echo -e "${DIM}Valid keys: engine, persona, model, optimizer_provider, optimizer_model, daemon_prompt, wait_for_key, emphasis, view${RESET}" >&2
+      echo -e "${DIM}Valid keys: engine, persona, model, kokoro_url, optimizer_provider, optimizer_model, daemon_prompt, wait_for_key, emphasis, view${RESET}" >&2
       exit 1
       ;;
   esac
@@ -1382,9 +1407,34 @@ cmd_daemon() {
     status)
       header
       echo "" >&2
-      echo -e "${BOLD}Local Daemons & Web Server${RESET}  ${DIM}(resident models & persistent Web UI)${RESET}" >&2
+      echo -e "${BOLD}Daemons, Remote GPU & Web Server${RESET}  ${DIM}(off-computer GPU, resident models & Web UI)${RESET}" >&2
       echo -e "${DIM}───────────────────────────────────────────────────────${RESET}" >&2
-      daemon_status_one "kokoro" "Kokoro TTS"
+      if [[ -n "${CFG_KOKORO_URL:-}" ]]; then
+        local r_info
+        r_info=$("$PYTHON" - "${CFG_KOKORO_URL}" <<'PYEOF'
+import sys, json, urllib.request
+url = sys.argv[1].rstrip("/")
+try:
+    with urllib.request.urlopen(f"{url}/health", timeout=0.8) as r:
+        d = json.loads(r.read().decode("utf-8", errors="replace"))
+        h = d.get("host") or "remote"
+        dev = d.get("device") or "ok"
+        print(f"ok|{h}|{dev}")
+except Exception:
+    print("down||")
+PYEOF
+        )
+        local r_st="${r_info%%|*}"
+        local r_rest="${r_info#*|}"
+        local r_host="${r_rest%%|*}"
+        local r_dev="${r_rest#*|}"
+        if [[ "$r_st" == "ok" ]]; then
+          echo -e "  ${BOLD}Kokoro Remote${RESET}  ${GREEN}● running${RESET}  ${CYAN}${CFG_KOKORO_URL}${RESET}  ${DIM}(host: ${r_host}, device: ${r_dev})${RESET}" >&2
+        else
+          echo -e "  ${BOLD}Kokoro Remote${RESET}  ${YELLOW}○ unreachable${RESET}  ${DIM}${CFG_KOKORO_URL} (will fall back to local)${RESET}" >&2
+        fi
+      fi
+      daemon_status_one "kokoro" "Kokoro Local"
       daemon_status_one "bark" "Suno Bark"
       web_status_one "$WEB_DEFAULT_HOST" "$WEB_DEFAULT_PORT"
       echo "" >&2
@@ -1967,6 +2017,8 @@ $(echo -e "${BOLD}OPTIONS${RESET}")
         --json                    Output JSON metadata + base64 audio to stdout
         --optimizer-provider PROV Optimizer provider: gemini | openrouter
         --optimizer-model MODEL   Optimizer model (e.g. openrouter/free)
+        --kokoro-url URL          Run Kokoro on a remote GPU server (e.g. http://192.168.1.3:2480)
+        --kokoro-local            Force local on-device Kokoro (ignore configured kokoro_url)
         --help                    Show this help
         --version                 Show version
 
@@ -1986,6 +2038,8 @@ $(echo -e "${BOLD}EXAMPLES${RESET}")
     speak daemon start all          Pre-load local models (Kokoro & Bark) + Web UI
     speak daemon status             Check local model memory residency and Web UI status
     speak set engine kokoro         Default to offline Kokoro TTS
+    speak set kokoro_url lumen      Run Kokoro on lumen's RTX 3090 over 10GbE (local fallback)
+    speak set kokoro_url local      Switch Kokoro back to local on-device CPU
     speak set persona Puck          Change default persona
     speak set wait_for_key true     Wait for keystroke before playing (or false to autoplay)
     speak -P "Play right away"      Override wait_for_key and play immediately when synthesized
@@ -2225,6 +2279,8 @@ cmd_speak() {
   local show_mode=""
   local optimizer_provider_flag=""
   local optimizer_model_flag=""
+  local kokoro_url_flag=""
+  local kokoro_local_flag=false
 
   # Parse options (clean-slate CLI surface). No -g/-k/-f/--no-gcloud;
   # mutual-exclusion guard deleted by construction (single engine value).
@@ -2261,6 +2317,8 @@ cmd_speak() {
       --json) json_out=true; play=false; quiet=true; shift ;;
       --optimizer-provider|--opt-provider) optimizer_provider_flag="$2"; shift 2 ;;
       --optimizer-model|--opt-model) optimizer_model_flag="$2"; shift 2 ;;
+      --kokoro-url) kokoro_url_flag="$2"; shift 2 ;;
+      --kokoro-local|--local) kokoro_local_flag=true; shift ;;
       -s|--show)
         case "${2:-}" in
           wave|waveform|spec|spectrogram) show_mode="$2"; shift 2 ;;
@@ -2433,16 +2491,30 @@ cmd_speak() {
   local tmpdir="$SPEAK_TMPDIR"
   local wav_file="${tmpdir}/out.wav"
 
+  local effective_kokoro_url="${CFG_KOKORO_URL:-}"
+  [[ -n "${SPEAK_KOKORO_URL:-}" ]] && effective_kokoro_url="$SPEAK_KOKORO_URL"
+  [[ -n "$kokoro_url_flag" ]] && effective_kokoro_url="$kokoro_url_flag"
+  if [[ "$kokoro_local_flag" == true ]]; then
+    effective_kokoro_url=""
+    export SPEAK_KOKORO_LOCAL="true"
+  elif [[ -n "$effective_kokoro_url" ]]; then
+    export SPEAK_KOKORO_URL="$effective_kokoro_url"
+  fi
+
   # ── Header + badge (badge names the realization ACTUALLY rendered) ──
   header
   echo -ne "  ${GRAY}voice${RESET}  " >&2
   print_persona_badge "$persona" "$badge_name" >&2
-  echo -ne "  ${BLUE}$(engine_field "$engine" label)${RESET}" >&2
-  if [[ "$engine" == "kokoro" || "$engine" == "bark" ]]; then
-    if is_daemon_running "$engine"; then
-      echo -ne " ${GREEN}(daemon)${RESET}" >&2
-    else
-      echo -ne " ${DIM}(standalone)${RESET}" >&2
+  if [[ "$engine" == "kokoro" && -n "$effective_kokoro_url" ]]; then
+    echo -ne "  ${BLUE}Kokoro${RESET} ${GREEN}(remote: ${effective_kokoro_url#http://})${RESET}" >&2
+  else
+    echo -ne "  ${BLUE}$(engine_field "$engine" label)${RESET}" >&2
+    if [[ "$engine" == "kokoro" || "$engine" == "bark" ]]; then
+      if is_daemon_running "$engine"; then
+        echo -ne " ${GREEN}(daemon)${RESET}" >&2
+      else
+        echo -ne " ${DIM}(standalone)${RESET}" >&2
+      fi
     fi
   fi
   if [[ "$raw" == true ]]; then
@@ -2784,7 +2856,9 @@ print(json.dumps(meta, indent=2))
   fi
 
   # After recording / playback: if local model ran standalone, prompt to load daemon if enabled
-  if [[ "$engine" == "kokoro" || "$engine" == "bark" ]] && ! is_daemon_running "$engine"; then
+  if [[ "$engine" == "kokoro" && -n "$effective_kokoro_url" && "$tts_tokens" != "local" ]]; then
+    : # Remote Kokoro handled synthesis; no local daemon needed
+  elif [[ "$engine" == "kokoro" || "$engine" == "bark" ]] && ! is_daemon_running "$engine"; then
     local prompt_setting="${CFG_DAEMON_PROMPT:-true}"
     case "$(tolower "$prompt_setting")" in
       false|no|off|0) ;; # disabled by setting
@@ -2853,6 +2927,14 @@ dispatch_adapter() {
 aggregate_tokens() {
   local engine="$1"; shift
   if [[ "$engine" == "kokoro" || "$engine" == "bark" ]]; then
+    if [[ -n "${1:-}" && -f "${1}.tokens" ]]; then
+      local tok_val
+      tok_val=$(cat "${1}.tokens" 2>/dev/null | xargs || true)
+      if [[ -n "$tok_val" ]]; then
+        printf '%s' "$tok_val"
+        return
+      fi
+    fi
     printf 'local'
     return
   fi

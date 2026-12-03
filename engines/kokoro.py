@@ -420,14 +420,246 @@ def parse_realization(realization):
     return pairs
 
 
+def read_configured_kokoro_url() -> str:
+    """Resolve remote Kokoro server URL from env or ~/.config/speak/config."""
+    if os.environ.get("SPEAK_KOKORO_LOCAL", "").strip().lower() in ("1", "true", "yes", "on"):
+        return ""
+    env_url = os.environ.get("SPEAK_KOKORO_URL", "").strip()
+    if env_url:
+        return "" if env_url.lower() in ("local", "off", "none", "false") else env_url
+    cfg_path = os.path.expanduser("~/.config/speak/config")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == "kokoro_url":
+                        val = v.strip()
+                        if val.lower() in ("", "local", "off", "none", "false"):
+                            return ""
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def normalize_kokoro_base_url(raw_url: str) -> str:
+    u = raw_url.strip().rstrip("/")
+    for suffix in ("/v1/speak/synthesize", "/v1/audio/speech", "/v1"):
+        if u.endswith(suffix):
+            u = u[: -len(suffix)]
+            break
+    if u and not u.startswith(("http://", "https://")):
+        u = "http://" + u
+    return u.rstrip("/")
+
+
+def try_remote_kokoro_http(
+    raw_url: str,
+    text: str,
+    realization: str,
+    lang: str,
+    out_wav: str,
+    tokens_path: str,
+    err_path: str,
+) -> bool:
+    """Synthesize speech on a remote LAN/GPU Kokoro server (such as lumen).
+    Supports both:
+      1. Native `speak` GPU endpoint: POST /v1/speak/synthesize (exact clause timings + blends in 1 round-trip)
+      2. Standard OpenAI-compatible endpoint: POST /v1/audio/speech (hwdsl2 / Kokoro-FastAPI)
+    Returns True on success, False if unreachable so caller can fall back to local CPU."""
+    import io
+    import struct
+    import urllib.error
+    import urllib.parse
+    import wave
+
+    base_url = normalize_kokoro_base_url(raw_url)
+    if not base_url:
+        return False
+
+    parsed = urllib.parse.urlparse(base_url)
+    host_short = (parsed.hostname or "remote").split(".")[0]
+    if host_short == "192":
+        host_short = "lumen" if parsed.hostname == "192.168.1.3" else (parsed.hostname or "remote")
+
+    # Fast reachability probe (0.8s) so an asleep/offline GPU box falls back immediately
+    health_info = {}
+    try:
+        h_req = urllib.request.Request(f"{base_url}/health", method="GET")
+        with urllib.request.urlopen(h_req, timeout=0.8) as h_resp:
+            health_info = json.loads(h_resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        eprint(f"\r\033[K  \033[90m[kokoro] remote {base_url} unavailable ({exc}); falling back to local...\033[0m")
+        return False
+
+    remote_host = str(health_info.get("host") or host_short)
+    remote_dev = str(health_info.get("device") or "").lower()
+    token_badge = f"{remote_host}:{remote_dev}" if remote_dev else remote_host
+
+    # 1. Try native single-round-trip `speak` endpoint (/v1/speak/synthesize)
+    synth_url = f"{base_url}/v1/speak/synthesize"
+    payload = json.dumps(
+        {
+            "text": text,
+            "realization": realization,
+            "language_code": lang or "en-us",
+            "speed": 1.0,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        synth_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120.0) as resp:
+            frame = resp.read()
+            hdr_host = resp.headers.get("X-Kokoro-Host")
+            hdr_dev = resp.headers.get("X-Kokoro-Device")
+            if hdr_host:
+                token_badge = f"{hdr_host}:{hdr_dev}" if hdr_dev else hdr_host
+
+        if len(frame) < 8:
+            raise RuntimeError("truncated binary response from /v1/speak/synthesize")
+        json_len = struct.unpack(">I", frame[:4])[0]
+        timing_meta = json.loads(frame[4 : 4 + json_len].decode("utf-8"))
+        wav_bytes = frame[4 + json_len :]
+
+        with open(out_wav, "wb") as wf:
+            wf.write(wav_bytes)
+        with open(tokens_path, "w", encoding="utf-8") as tf:
+            tf.write(token_badge)
+        with open(out_wav + ".timing.json", "w", encoding="utf-8") as jf:
+            json.dump(timing_meta, jf)
+        if os.path.exists(err_path):
+            os.remove(err_path)
+        return True
+    except urllib.error.HTTPError as http_err:
+        if http_err.code != 404:
+            eprint(
+                f"  \033[33m[kokoro] remote {synth_url} HTTP {http_err.code}; falling back to local...\033[0m"
+            )
+            return False
+    except Exception as exc:
+        eprint(f"  \033[33m[kokoro] remote {synth_url} failed ({exc}); falling back to local...\033[0m")
+        return False
+
+    # 2. Fallback to standard OpenAI-compatible /v1/audio/speech (e.g. hwdsl2/kokoro-server on :8880)
+    try:
+        cleaned = clean_markdown_for_speech(text) or text.strip()
+        components = parse_realization(realization)
+        voice_id = components[0][0] if len(components) == 1 else "+".join(v for v, _ in components)
+
+        # Sentence-aware chunking under the 4096-char OpenAI speech API ceiling
+        raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned) if s.strip()]
+        if not raw_sentences:
+            raw_sentences = [cleaned]
+        batches = []
+        cur = ""
+        for s in raw_sentences:
+            if len(s) > 3500:
+                if cur:
+                    batches.append(cur)
+                    cur = ""
+                for i in range(0, len(s), 3500):
+                    batches.append(s[i : i + 3500])
+            elif cur and len(cur) + len(s) + 1 > 900:
+                batches.append(cur)
+                cur = s
+            else:
+                cur = f"{cur} {s}" if cur else s
+        if cur:
+            batches.append(cur)
+
+        pcm_parts = []
+        timing_clauses = []
+        sample_rate = 24000
+        sampwidth = 2
+        nchannels = 1
+        curr_frames = 0
+
+        speech_url = f"{base_url}/v1/audio/speech"
+        for b_text in batches:
+            oa_body = json.dumps(
+                {
+                    "model": "kokoro",
+                    "voice": voice_id,
+                    "input": b_text,
+                    "response_format": "wav",
+                    "speed": 1.0,
+                }
+            ).encode("utf-8")
+            oa_req = urllib.request.Request(
+                speech_url,
+                data=oa_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(oa_req, timeout=120.0) as oa_resp:
+                chunk_wav = oa_resp.read()
+            with wave.open(io.BytesIO(chunk_wav), "rb") as rwf:
+                sample_rate = rwf.getframerate()
+                sampwidth = rwf.getsampwidth()
+                nchannels = rwf.getnchannels()
+                nframes = rwf.getnframes()
+                pcm_parts.append(rwf.readframes(nframes))
+
+            start_sec = curr_frames / float(sample_rate)
+            end_sec = (curr_frames + nframes) / float(sample_rate)
+            curr_frames += nframes
+            timing_clauses.append(
+                {
+                    "text": b_text,
+                    "words": b_text.split(),
+                    "start": round(start_sec, 4),
+                    "speech_end": round(end_sec, 4),
+                    "end": round(end_sec, 4),
+                }
+            )
+
+        with wave.open(out_wav, "wb") as out_wf:
+            out_wf.setnchannels(nchannels)
+            out_wf.setsampwidth(sampwidth)
+            out_wf.setframerate(sample_rate)
+            for part in pcm_parts:
+                out_wf.writeframes(part)
+
+        timing_meta = {
+            "sample_rate": sample_rate,
+            "total_duration": round(curr_frames / float(sample_rate), 4),
+            "cleaned_text": " ".join(c["text"] for c in timing_clauses),
+            "clauses": timing_clauses,
+            "host": remote_host,
+        }
+        with open(tokens_path, "w", encoding="utf-8") as tf:
+            tf.write(token_badge)
+        with open(out_wav + ".timing.json", "w", encoding="utf-8") as jf:
+            json.dump(timing_meta, jf)
+        if os.path.exists(err_path):
+            os.remove(err_path)
+        return True
+    except Exception as exc:
+        eprint(f"  \033[33m[kokoro] remote OpenAI speech fallback failed ({exc}); using local...\033[0m")
+        return False
+
+
 def main():
-    p = argparse.ArgumentParser(description="Kokoro local TTS adapter (speak)")
+    p = argparse.ArgumentParser(description="Kokoro local/remote TTS adapter (speak)")
     p.add_argument("--realization", required=True,
                    help="native voice id, or blend spec 'voice:weight,voice:weight'")
     p.add_argument("--output", required=True, help="output WAV path")
     p.add_argument("--language-code", dest="language_code", default="en-us",
                    help="locale supplied by the driver (never inferred here)")
     p.add_argument("--model", default=None, help="optional; ignored (kokoro uses its onnx model file)")
+    p.add_argument("--kokoro-url", dest="kokoro_url", default=None,
+                   help="optional remote Kokoro server URL (e.g. http://192.168.1.3:2480)")
+    p.add_argument("--kokoro-local", dest="kokoro_local", action="store_true",
+                   help="force local on-device Kokoro execution, ignoring kokoro_url")
     p.add_argument("--text", default=None, help="escape hatch; otherwise text is read from stdin")
     args = p.parse_args()
 
@@ -451,7 +683,21 @@ def main():
     if not text.strip():
         fail("empty chunk text")
 
-    # Fast path: check if persistent Kokoro daemon is running
+    # 0. Off-computer GPU fast path (e.g. lumen over 10GbE) with automatic local fallback
+    remote_url = "" if args.kokoro_local else (args.kokoro_url or read_configured_kokoro_url())
+    if remote_url:
+        if try_remote_kokoro_http(
+            raw_url=remote_url,
+            text=text.strip(),
+            realization=args.realization.strip(),
+            lang=args.language_code,
+            out_wav=out,
+            tokens_path=tokens_path,
+            err_path=err_path,
+        ):
+            sys.exit(0)
+
+    # 1. Local fast path: check if persistent Kokoro daemon is running
     sock_path = os.path.expanduser("~/.config/speak/kokoro.sock")
     if os.path.exists(sock_path):
         try:
