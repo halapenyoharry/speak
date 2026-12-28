@@ -1,0 +1,147 @@
+{
+  "name": "speak-vscode",
+  "displayName": "Speak",
+  "description": "Play selected text aloud through speak from the editor context menu and status bar, following .project-bible.json speak_voice with instant overrides.",
+  "version": "0.1.0",
+  "publisher": "halapenyoharry",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "scripts": {
+    "test": "node --test tests/core.test.js",
+    "check": "node --check extension.js && node --check src/core.js && node --test tests/core.test.js"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "speak.playSelection",
+        "title": "Speak: Play Selection",
+        "icon": "$(play)"
+      },
+      {
+        "command": "speak.stop",
+        "title": "Speak: Stop Playback",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "speak.playClipboard",
+        "title": "Speak: Play Clipboard",
+        "icon": "$(clippy)"
+      },
+      {
+        "command": "speak.openMenu",
+        "title": "Speak: Voice & Playback Settings…",
+        "icon": "$(unmute)"
+      },
+      {
+        "command": "speak.chooseVoiceOverride",
+        "title": "Speak: Override Voice…"
+      },
+      {
+        "command": "speak.clearVoiceOverride",
+        "title": "Speak: Use .project-bible.json Voice (Clear Override)"
+      },
+      {
+        "command": "speak.saveProjectBibleVoice",
+        "title": "Speak: Save Project Voice to .project-bible.json…"
+      },
+      {
+        "command": "speak.testVoice",
+        "title": "Speak: Test Active Voice"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "speak.playSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@1"
+        },
+        {
+          "command": "speak.stop",
+          "when": "speak.isPlaying",
+          "group": "navigation@2"
+        },
+        {
+          "command": "speak.openMenu",
+          "when": "editorTextFocus",
+          "group": "9_cutcopypaste@99"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Speak",
+      "properties": {
+        "speak.voicePolicy": {
+          "type": "string",
+          "enum": [
+            "projectBible",
+            "override",
+            "defaultOnly"
+          ],
+          "enumDescriptions": [
+            "Use speak_voice from the nearest .project-bible.json when present, falling back to speak.fallbackVoice or speak's default persona.",
+            "Always use speak.voiceOverride instead of .project-bible.json.",
+            "Ignore .project-bible.json and always use speak.fallbackVoice or speak's default persona."
+          ],
+          "default": "projectBible",
+          "description": "How Speak selects the active voice for this window or workspace."
+        },
+        "speak.voiceOverride": {
+          "type": "string",
+          "default": "",
+          "description": "Persona ID used when speak.voicePolicy is set to 'override' (for example: river, puck, heart, daniel)."
+        },
+        "speak.fallbackVoice": {
+          "type": "string",
+          "default": "",
+          "description": "Fallback persona ID when .project-bible.json has no speak_voice (leave empty to follow ~/.config/speak/config or voices.yaml)."
+        },
+        "speak.engine": {
+          "type": "string",
+          "enum": [
+            "",
+            "kokoro",
+            "kokoro-local",
+            "gemini",
+            "gcloud",
+            "bark"
+          ],
+          "enumDescriptions": [
+            "Follow active engine from ~/.config/speak/config.",
+            "Kokoro TTS (uses configured remote kokoro_url if set, with automatic local fallback).",
+            "Kokoro TTS forced on local CPU (--kokoro-local).",
+            "Gemini Cloud TTS.",
+            "Google Cloud Chirp 3 HD.",
+            "Suno Bark (local)."
+          ],
+          "default": "",
+          "description": "Engine override for Speak playback. Leave empty to use ~/.config/speak/config."
+        },
+        "speak.cleanMarkdown": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clean Markdown formatting, link targets, and long file paths into natural prose before synthesis."
+        },
+        "speak.rawMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass -r (--raw) to speak to skip the LLM narration-tag optimizer for immediate playback."
+        },
+        "speak.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the speak executable (auto-detected from ~/.local/bin/speak or /opt/homebrew/bin/speak when empty)."
+        }
+      }
+    }
+  }
+}
