@@ -610,13 +610,50 @@ async def run_cli(request: Request) -> StreamingResponse:
     )
 
 
+EXO_INDEX = STATIC_DIR / "exo" / "index.html"
+
+
+def resolve_active_ui() -> str:
+    requested = os.environ.get("SPEAK_WEB_UI", "auto").strip().lower()
+    if requested == "classic":
+        return "classic"
+    if requested == "exo":
+        return "exo" if EXO_INDEX.exists() else "classic"
+    return "exo" if EXO_INDEX.exists() else "classic"
+
+
 @app.get("/api/health")
 async def get_health() -> JSONResponse:
-    return JSONResponse({"status": "ok", "pid": os.getpid(), "version": "1.2.0"})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "pid": os.getpid(),
+            "version": "1.2.0",
+            "ui": resolve_active_ui(),
+            "exo_built": EXO_INDEX.exists(),
+        }
+    )
 
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_index() -> FileResponse:
+    if resolve_active_ui() == "exo" and EXO_INDEX.exists():
+        return FileResponse(EXO_INDEX, media_type="text/html")
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="static/index.html not found")
+    return FileResponse(index_file, media_type="text/html")
+
+
+@app.api_route("/exo", methods=["GET", "HEAD"], response_class=HTMLResponse)
+async def serve_exo_index() -> FileResponse:
+    if not EXO_INDEX.exists():
+        raise HTTPException(status_code=404, detail="static/exo/index.html not built; run npm run build in webui/")
+    return FileResponse(EXO_INDEX, media_type="text/html")
+
+
+@app.api_route("/classic", methods=["GET", "HEAD"], response_class=HTMLResponse)
+async def serve_classic_index() -> FileResponse:
     index_file = STATIC_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="static/index.html not found")
@@ -632,11 +669,19 @@ if __name__ == "__main__":
     import atexit
 
     parser = argparse.ArgumentParser(description="Run the non-invasive speak Web UI Sidecar")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=2420, help="Bind port (default: 2420)")
+    parser.add_argument(
+        "--ui",
+        choices=["auto", "exo", "classic"],
+        default=os.environ.get("SPEAK_WEB_UI", "auto"),
+        help="Front-end UI mode: auto (ExoskeletonShell when built), exo, or classic",
+    )
     args = parser.parse_args()
+    os.environ["SPEAK_WEB_UI"] = args.ui
 
-    pid_file = Path.home() / ".config" / "speak" / "web.pid"
+    pid_name = "web.pid" if args.port == 2420 else f"web-{args.port}.pid"
+    pid_file = Path.home() / ".config" / "speak" / pid_name
     try:
         pid_file.parent.mkdir(parents=True, exist_ok=True)
         pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
@@ -652,5 +697,8 @@ if __name__ == "__main__":
 
     atexit.register(_cleanup_pid)
 
-    print(f"  speak Web UI Sidecar listening on http://{args.host}:{args.port} (pid: {os.getpid()})", file=sys.stderr)
+    print(
+        f"  speak Web UI Sidecar ({resolve_active_ui()}) listening on http://{args.host}:{args.port} (pid: {os.getpid()})",
+        file=sys.stderr,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

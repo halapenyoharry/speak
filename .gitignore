@@ -7,3 +7,5 @@ outputs/
 .claude/
 .wrangler/
 vscode-speak/dist/
+webui/node_modules/
+static/exo/
