@@ -15,6 +15,8 @@ const {
   buildSpeakInvocation,
   buildSpeakEnv
 } = require('../src/core');
+const { packVsix } = require('../scripts/pack-vsix');
+const { execFileSync } = require('node:child_process');
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'speak-vscode-test-'));
@@ -431,4 +433,29 @@ test('extension activates paired status bar controls, resolves .project-bible.js
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('packVsix builds a valid .vsix archive with manifest and extension assets', (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const vsixPath = packVsix(path.join(tmpDir, 'speak-vscode-0.1.0.vsix'));
+  assert.ok(fs.existsSync(vsixPath));
+
+  const listingJson = execFileSync(
+    'python3',
+    ['-c', 'import json, sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps(z.namelist()))', vsixPath],
+    { encoding: 'utf8' }
+  );
+  const names = JSON.parse(listingJson);
+  for (const expected of [
+    '[Content_Types].xml',
+    'extension.vsixmanifest',
+    'extension/package.json',
+    'extension/extension.js',
+    'extension/src/core.js',
+    'extension/README.md'
+  ]) {
+    assert.ok(names.includes(expected), `missing ${expected} in VSIX`);
+  }
+});
+
 

@@ -6,3 +6,4 @@ scratch/
 outputs/
 .claude/
 .wrangler/
+vscode-speak/dist/

@@ -17,7 +17,8 @@
   "main": "./extension.js",
   "scripts": {
     "test": "node --test tests/core.test.js",
-    "check": "node --check extension.js && node --check src/core.js && node --test tests/core.test.js"
+    "package": "node scripts/pack-vsix.js",
+    "check": "node --check extension.js && node --check src/core.js && node --check scripts/pack-vsix.js && node --test tests/core.test.js"
   },
   "contributes": {
     "commands": [
