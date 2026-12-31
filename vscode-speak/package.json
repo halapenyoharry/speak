@@ -4,6 +4,7 @@
   "description": "Play selected text aloud through speak from the editor context menu and status bar, following .project-bible.json speak_voice with instant overrides.",
   "version": "0.1.0",
   "publisher": "halapenyoharry",
+  "icon": "icon.png",
   "private": true,
   "engines": {
     "vscode": "^1.80.0"

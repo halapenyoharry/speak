@@ -451,6 +451,7 @@ test('packVsix builds a valid .vsix archive with manifest and extension assets',
     'extension.vsixmanifest',
     'extension/package.json',
     'extension/extension.js',
+    'extension/icon.png',
     'extension/src/core.js',
     'extension/README.md'
   ]) {

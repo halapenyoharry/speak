@@ -660,6 +660,30 @@ async def serve_classic_index() -> FileResponse:
     return FileResponse(index_file, media_type="text/html")
 
 
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"])
+async def serve_favicon_ico() -> FileResponse:
+    target = STATIC_DIR / "favicon.ico"
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="favicon.ico not found")
+    return FileResponse(target, media_type="image/x-icon")
+
+
+@app.api_route("/apple-touch-icon.png", methods=["GET", "HEAD"])
+async def serve_apple_touch_icon() -> FileResponse:
+    target = STATIC_DIR / "icons" / "apple-touch-icon.png"
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="apple-touch-icon.png not found")
+    return FileResponse(target, media_type="image/png")
+
+
+@app.api_route("/site.webmanifest", methods=["GET", "HEAD"])
+async def serve_site_webmanifest() -> FileResponse:
+    target = STATIC_DIR / "site.webmanifest"
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="site.webmanifest not found")
+    return FileResponse(target, media_type="application/manifest+json")
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

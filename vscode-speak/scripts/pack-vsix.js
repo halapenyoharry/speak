@@ -28,6 +28,7 @@ function packVsix(outputPath) {
     '  <Default Extension=".json" ContentType="application/json"/>',
     '  <Default Extension=".js" ContentType="application/javascript"/>',
     '  <Default Extension=".md" ContentType="text/markdown"/>',
+    '  <Default Extension=".png" ContentType="image/png"/>',
     '  <Default Extension=".vsixmanifest" ContentType="text/xml"/>',
     '</Types>',
     ''
@@ -58,6 +59,7 @@ function packVsix(outputPath) {
     '      <Property Id="Microsoft.VisualStudio.Services.GitHubFlavoredMarkdown" Value="true" />',
     '      <Property Id="Microsoft.VisualStudio.Services.Content.Pricing" Value="Free" />',
     '    </Properties>',
+    '    <Icon>extension/icon.png</Icon>',
     '  </Metadata>',
     '  <Installation>',
     '    <InstallationTarget Id="Microsoft.VisualStudio.Code" />',
@@ -66,6 +68,7 @@ function packVsix(outputPath) {
     '  <Assets>',
     '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />',
     '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />',
+    '    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true" />',
     '  </Assets>',
     '</PackageManifest>',
     ''
@@ -75,6 +78,7 @@ function packVsix(outputPath) {
     'package.json',
     'extension.js',
     'README.md',
+    'icon.png',
     'src/core.js'
   ];
 
