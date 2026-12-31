@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test src/teleprompter.test.ts",
+    "test": "node --experimental-strip-types --test src/teleprompter.test.ts src/tab-wrap.test.ts",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && node --experimental-strip-types --test src/teleprompter.test.ts",
+    "check": "tsc --noEmit && node --experimental-strip-types --test src/teleprompter.test.ts src/tab-wrap.test.ts",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
