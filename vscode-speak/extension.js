@@ -3,6 +3,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const {
   loadSpeakCatalog,
+  toggleUserFavoriteVoice,
   findProjectBible,
   writeProjectBibleVoice,
   resolveEffectiveVoice,
@@ -74,8 +75,8 @@ function formatEngineSummary(engineSetting, catalog) {
     return 'kokoro (local CPU)';
   }
   const active = engineSetting || catalog.configEngine || 'kokoro';
-  if (active === 'kokoro' && catalog.kokoroUrl) {
-    return `kokoro (${catalog.kokoroUrl})`;
+  if (['kokoro', 'phonon', 's2-pro', 'drama-3'].includes(active) && catalog.kokoroUrl) {
+    return `${active} (${catalog.kokoroUrl})`;
   }
   return active;
 }
@@ -153,20 +154,19 @@ function activate(context) {
         : 'Select text and click to speak, or click now to open Speak settings & clipboard playback';
     }
 
+    const displayVoice = voiceInfo.supportedOnEngine
+      ? voiceInfo.voice
+      : (voiceInfo.effectivePlaybackVoice || catalog.defaultPersona);
     const prefix = voiceInfo.glyph ? `${voiceInfo.glyph} ` : '$(unmute) ';
     let suffix = '';
     if (voiceInfo.isOverride) {
       suffix = ' (override)';
     } else if (voiceInfo.bibleIgnored) {
       suffix = ' (default)';
-    } else if (!voiceInfo.supportedOnEngine) {
-      suffix = ' (!)';
     }
-    voiceItem.text = `${prefix}${voiceInfo.voice}${suffix}`;
+    voiceItem.text = `${prefix}${displayVoice}${suffix}`;
     voiceItem.command = 'speak.openMenu';
-    voiceItem.backgroundColor = !voiceInfo.supportedOnEngine
-      ? new vscode.ThemeColor('statusBarItem.errorBackground')
-      : undefined;
+    voiceItem.backgroundColor = undefined;
 
     const bibleLine = bible.speakVoice
       ? `.project-bible.json voice: ${bible.speakVoice} (${bible.voiceBiblePath})`
@@ -220,21 +220,10 @@ function activate(context) {
       return;
     }
 
-    const chosenVoice = options.voice || voiceInfo.voice;
-    const voiceEntry = catalog.voices.find((v) => v.id.toLowerCase() === chosenVoice.toLowerCase());
-    if (voiceEntry && !voiceEntry.engines.includes(catalog.activeEngine)) {
-      const pick = await vscode.window.showWarningMessage(
-        `Voice "${chosenVoice}" is available on ${voiceEntry.engines.join(', ')}, not "${catalog.activeEngine}".`,
-        'Choose Voice Override…',
-        'Switch Engine…'
-      );
-      if (pick === 'Choose Voice Override…') {
-        await chooseVoiceOverride('session');
-      } else if (pick === 'Switch Engine…') {
-        await chooseEngine();
-      }
-      return;
-    }
+    const chosenVoice = options.voice ||
+      (voiceInfo.supportedOnEngine
+        ? voiceInfo.voice
+        : (voiceInfo.effectivePlaybackVoice || catalog.defaultPersona));
 
     const cleaned = options.skipCleaning
       ? (rawText || '').trim()
@@ -530,14 +519,29 @@ function activate(context) {
       {
         label: 'kokoro',
         description: catalog.kokoroUrl
-          ? `Remote GPU (${catalog.kokoroUrl}) with automatic local fallback`
-          : 'Kokoro TTS',
+          ? `Kokoro v1.0 via ${catalog.kokoroUrl} (automatic local fallback)`
+          : 'Kokoro v1.0 TTS',
         value: 'kokoro'
       },
       {
         label: 'kokoro-local',
         description: 'Force local CPU Kokoro (--kokoro-local)',
         value: 'kokoro-local'
+      },
+      {
+        label: 'phonon',
+        description: 'Gradium Phonon 31M English (43 voices via unified TTS server)',
+        value: 'phonon'
+      },
+      {
+        label: 's2-pro',
+        description: 'Fish Audio S2 Pro 4B 44.1 kHz (prosody tags & cloning)',
+        value: 's2-pro'
+      },
+      {
+        label: 'drama-3',
+        description: 'Fish Audio Drama 3 35B MoE 44.1 kHz (16 character speakers)',
+        value: 'drama-3'
       },
       {
         label: 'gemini',
@@ -569,6 +573,20 @@ function activate(context) {
     const target = hasWorkspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
     await vscode.workspace.getConfiguration('speak').update('engine', picked.value, target);
     updateStatusBar();
+  }
+
+  async function toggleFavoriteActiveVoice() {
+    const { catalog, voiceInfo } = resolveCurrentState();
+    const activeVoice = voiceInfo.supportedOnEngine
+      ? voiceInfo.voice
+      : (voiceInfo.effectivePlaybackVoice || catalog.defaultPersona);
+    const res = toggleUserFavoriteVoice(catalog.activeEngine, activeVoice);
+    updateStatusBar();
+    vscode.window.showInformationMessage(
+      res.favorite
+        ? `★ Marked "${activeVoice}" (${catalog.activeEngine}) as a favorite voice.`
+        : `☆ Removed "${activeVoice}" (${catalog.activeEngine}) from favorites.`
+    );
   }
 
   async function toggleBooleanSetting(key) {
@@ -622,9 +640,16 @@ function activate(context) {
         action: 'playClipboard'
       },
       {
-        label: `$(unmute) Test Active Voice (${voiceInfo.voice})`,
+        label: `$(unmute) Test Active Voice (${voiceInfo.effectivePlaybackVoice || voiceInfo.voice})`,
         description: voiceInfo.sourceLabel,
         action: 'testVoice'
+      },
+      {
+        label: voiceInfo.isFavorite
+          ? `$(star-full) Unstar Favorite Voice (${voiceInfo.effectivePlaybackVoice || voiceInfo.voice})`
+          : `$(star-empty) Mark Voice as Favorite ★ (${voiceInfo.effectivePlaybackVoice || voiceInfo.voice})`,
+        description: 'Saved in ~/.config/speak/user_voices.json and pinned to top of voice lists',
+        action: 'toggleFavorite'
       },
       { label: 'Voice & .project-bible.json', kind: vscode.QuickPickItemKind.Separator }
     );
@@ -720,6 +745,9 @@ function activate(context) {
       case 'testVoice':
         await testActiveVoice();
         break;
+      case 'toggleFavorite':
+        await toggleFavoriteActiveVoice();
+        break;
       case 'clearOverride':
         await clearVoiceOverride();
         break;
@@ -774,6 +802,7 @@ function activate(context) {
     vscode.commands.registerCommand('speak.chooseVoiceOverride', () => chooseVoiceOverride('ask')),
     vscode.commands.registerCommand('speak.clearVoiceOverride', clearVoiceOverride),
     vscode.commands.registerCommand('speak.saveProjectBibleVoice', saveProjectBibleVoice),
+    vscode.commands.registerCommand('speak.toggleFavoriteVoice', toggleFavoriteActiveVoice),
     vscode.commands.registerCommand('speak.testVoice', testActiveVoice),
     vscode.window.onDidChangeActiveTextEditor(() => updateStatusBar()),
     vscode.window.onDidChangeTextEditorSelection(() => updateStatusBar()),

@@ -37,12 +37,20 @@ function resolveSpeakBin(options = {}) {
   return null;
 }
 
+function hasCatalogFiles(dirPath) {
+  if (!dirPath) return false;
+  return (
+    fs.existsSync(path.join(dirPath, 'engines.yaml')) ||
+    fs.existsSync(path.join(dirPath, 'voices.yaml'))
+  );
+}
+
 function resolveSpeakRoot(options = {}) {
-  if (options.speakRoot && fs.existsSync(path.join(options.speakRoot, 'voices.yaml'))) {
+  if (options.speakRoot && hasCatalogFiles(options.speakRoot)) {
     return options.speakRoot;
   }
   const repoRoot = path.resolve(__dirname, '..', '..');
-  if (fs.existsSync(path.join(repoRoot, 'voices.yaml'))) {
+  if (hasCatalogFiles(repoRoot)) {
     return repoRoot;
   }
   const binPath = resolveSpeakBin(options);
@@ -50,7 +58,7 @@ function resolveSpeakRoot(options = {}) {
     try {
       const real = fs.realpathSync(binPath);
       const dir = path.dirname(real);
-      if (fs.existsSync(path.join(dir, 'voices.yaml'))) {
+      if (hasCatalogFiles(dir)) {
         return dir;
       }
     } catch {
@@ -59,7 +67,7 @@ function resolveSpeakRoot(options = {}) {
   }
   const home = options.homeDir || os.homedir();
   const direct = path.join(home, 'Projects', 'speak');
-  if (fs.existsSync(path.join(direct, 'voices.yaml'))) {
+  if (hasCatalogFiles(direct)) {
     return direct;
   }
   return null;
@@ -71,6 +79,9 @@ function readSpeakConfig(options = {}) {
   const config = {
     engine: 'kokoro',
     persona: null,
+    voice: null,
+    perEngineVoices: {},
+    ttsUrl: null,
     kokoroUrl: null,
     waitForKey: true
   };
@@ -85,9 +96,21 @@ function readSpeakConfig(options = {}) {
       const key = trimmed.slice(0, eq).trim();
       const val = trimmed.slice(eq + 1).trim();
       if (key === 'engine' && val) config.engine = val;
-      else if (key === 'persona' && val) config.persona = val;
-      else if (key === 'kokoro_url') config.kokoroUrl = val || null;
-      else if (key === 'wait_for_key' && val) {
+      else if (key === 'voice' && val) {
+        config.voice = val;
+        if (!config.persona) config.persona = val;
+      } else if (key === 'persona' && val) {
+        config.persona = val;
+        if (!config.voice) config.voice = val;
+      } else if (key.startsWith('voice.') && val) {
+        config.perEngineVoices[key.slice('voice.'.length)] = val;
+      } else if (key === 'tts_url') {
+        config.ttsUrl = val || null;
+        if (!config.kokoroUrl) config.kokoroUrl = val || null;
+      } else if (key === 'kokoro_url') {
+        config.kokoroUrl = val || null;
+        if (!config.ttsUrl) config.ttsUrl = val || null;
+      } else if (key === 'wait_for_key' && val) {
         config.waitForKey = ['true', 'yes', 'on', '1'].includes(val.toLowerCase());
       }
     }
@@ -95,6 +118,43 @@ function readSpeakConfig(options = {}) {
     // keep defaults
   }
   return config;
+}
+
+function readUserVoices(options = {}) {
+  const home = options.homeDir || os.homedir();
+  const uvPath = options.userVoicesPath || path.join(home, '.config', 'speak', 'user_voices.json');
+  const empty = { favorites: {}, custom_voices: {} };
+  if (!fs.existsSync(uvPath)) return empty;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(uvPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      favorites: parsed.favorites && typeof parsed.favorites === 'object' ? parsed.favorites : {},
+      custom_voices: parsed.custom_voices && typeof parsed.custom_voices === 'object' ? parsed.custom_voices : {}
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function toggleUserFavoriteVoice(engine, voiceId, options = {}) {
+  const home = options.homeDir || os.homedir();
+  const uvPath = options.userVoicesPath || path.join(home, '.config', 'speak', 'user_voices.json');
+  const data = readUserVoices(options);
+  const current = Array.isArray(data.favorites[engine]) ? [...data.favorites[engine]] : [];
+  const idx = current.findIndex((x) => String(x).toLowerCase() === String(voiceId).toLowerCase());
+  let nowFavorite = false;
+  if (idx >= 0) {
+    current.splice(idx, 1);
+    nowFavorite = false;
+  } else {
+    current.unshift(voiceId);
+    nowFavorite = true;
+  }
+  data.favorites[engine] = current;
+  fs.mkdirSync(path.dirname(uvPath), { recursive: true });
+  fs.writeFileSync(uvPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  return { favorite: nowFavorite, favorites: current, path: uvPath };
 }
 
 function unquoteYamlScalar(raw) {
@@ -182,6 +242,107 @@ function parseVoicesYaml(yamlText) {
   return { defaultPersona, voices };
 }
 
+function parseInlineFlowMap(rawMap) {
+  const inner = rawMap.trim().replace(/^\{|\}$/g, '').trim();
+  const out = {};
+  if (!inner) return out;
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote && inner[i - 1] !== '\\') quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === ',') {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur);
+  for (const part of parts) {
+    const colon = part.indexOf(':');
+    if (colon === -1) continue;
+    const k = part.slice(0, colon).trim();
+    const v = unquoteYamlScalar(part.slice(colon + 1));
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseEnginesYaml(yamlText) {
+  const engines = {};
+  let inEngines = false;
+  let currentEngine = null;
+  let inNativeVoices = false;
+
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (indent === 0) {
+      inEngines = trimmed === 'engines:';
+      currentEngine = null;
+      inNativeVoices = false;
+      continue;
+    }
+    if (!inEngines) continue;
+
+    if (indent === 2 && trimmed.endsWith(':')) {
+      const eid = trimmed.slice(0, -1).trim();
+      currentEngine = {
+        id: eid,
+        label: eid,
+        defaultVoice: '',
+        voices: []
+      };
+      engines[eid] = currentEngine;
+      inNativeVoices = false;
+      continue;
+    }
+    if (!currentEngine) continue;
+
+    if (indent === 4) {
+      if (trimmed === 'native_voices:') {
+        inNativeVoices = true;
+      } else {
+        inNativeVoices = false;
+        const colon = trimmed.indexOf(':');
+        if (colon !== -1) {
+          const k = trimmed.slice(0, colon).trim();
+          const v = unquoteYamlScalar(trimmed.slice(colon + 1));
+          if (k === 'label') currentEngine.label = v;
+          else if (k === 'default_voice') currentEngine.defaultVoice = v;
+          else if (k === 'default_persona' && !currentEngine.defaultVoice) currentEngine.defaultVoice = v;
+        }
+      }
+      continue;
+    }
+
+    if (inNativeVoices && indent === 6) {
+      const colon = trimmed.indexOf(':');
+      if (colon === -1) continue;
+      const vid = trimmed.slice(0, colon).trim();
+      const rest = trimmed.slice(colon + 1).trim();
+      const meta = rest.startsWith('{') ? parseInlineFlowMap(rest) : {};
+      currentEngine.voices.push({
+        id: vid,
+        name: meta.name || vid,
+        style: meta.style || 'Native',
+        intent: meta.description || '',
+        languageCode: meta.language_code || 'en-us'
+      });
+    }
+  }
+  return engines;
+}
+
 function normalizeEngineKey(engineSetting, configEngine) {
   const chosen = (engineSetting && engineSetting.trim()) ? engineSetting.trim() : (configEngine || 'kokoro');
   if (chosen === 'kokoro-local') return 'kokoro';
@@ -190,6 +351,7 @@ function normalizeEngineKey(engineSetting, configEngine) {
 
 function loadSpeakCatalog(options = {}) {
   const config = readSpeakConfig(options);
+  const userVoices = readUserVoices(options);
   const speakRoot = resolveSpeakRoot(options);
   const speakBin = resolveSpeakBin(options);
   const engineKey = normalizeEngineKey(options.engineSetting, config.engine);
@@ -199,14 +361,93 @@ function loadSpeakCatalog(options = {}) {
       available: false,
       activeEngine: engineKey,
       configEngine: config.engine,
-      configPersona: config.persona,
-      kokoroUrl: config.kokoroUrl,
-      defaultPersona: config.persona || 'puck',
+      configPersona: config.perEngineVoices[engineKey] || config.voice || config.persona,
+      perEngineVoices: config.perEngineVoices,
+      kokoroUrl: config.ttsUrl || config.kokoroUrl,
+      defaultPersona: config.voice || config.persona || 'af_river',
       speakBin,
       speakRoot: null,
       sourcePath: null,
       voices: []
     };
+  }
+
+  const enginesPath = path.join(speakRoot, 'engines.yaml');
+  if (fs.existsSync(enginesPath)) {
+    try {
+      const parsedEngines = parseEnginesYaml(fs.readFileSync(enginesPath, 'utf8'));
+      const engObj = parsedEngines[engineKey];
+      if (engObj && engObj.voices.length > 0) {
+        const favSet = new Set(
+          ((userVoices.favorites && userVoices.favorites[engineKey]) || []).map((x) => String(x).toLowerCase())
+        );
+        const voices = [];
+
+        for (const [slug, cmeta] of Object.entries(userVoices.custom_voices || {})) {
+          if (!cmeta || typeof cmeta !== 'object') continue;
+          if (String(cmeta.engine || '').toLowerCase() !== engineKey.toLowerCase()) continue;
+          const isFav = favSet.has(slug.toLowerCase());
+          voices.push({
+            id: slug,
+            name: cmeta.name || slug,
+            intent: cmeta.description || 'Modified custom voice',
+            style: 'Modified Voice',
+            glyph: isFav ? '★' : '✦',
+            isFavorite: isFav,
+            isCustom: true,
+            isDefault: slug.toLowerCase() === String(engObj.defaultVoice || '').toLowerCase(),
+            engines: [engineKey],
+            supportedOnEngine: true
+          });
+        }
+
+        for (const nv of engObj.voices) {
+          const isFav = favSet.has(nv.id.toLowerCase());
+          voices.push({
+            id: nv.id,
+            name: nv.name || nv.id,
+            intent: nv.intent || '',
+            style: nv.style || 'Native',
+            glyph: isFav ? '★' : '●',
+            isFavorite: isFav,
+            isCustom: false,
+            isDefault: nv.id.toLowerCase() === String(engObj.defaultVoice || '').toLowerCase(),
+            engines: [engineKey],
+            supportedOnEngine: true
+          });
+        }
+
+        voices.sort((a, b) => {
+          if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+          if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1;
+          if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+          return a.id.localeCompare(b.id);
+        });
+
+        const firstFav = voices.find((v) => v.isFavorite);
+        const defaultVoice =
+          config.perEngineVoices[engineKey] ||
+          (firstFav ? firstFav.id : '') ||
+          engObj.defaultVoice ||
+          voices[0].id;
+
+        return {
+          available: true,
+          activeEngine: engineKey,
+          configEngine: config.engine,
+          configPersona: config.perEngineVoices[engineKey] || config.voice || config.persona,
+          perEngineVoices: config.perEngineVoices,
+          kokoroUrl: config.ttsUrl || config.kokoroUrl,
+          defaultPersona: defaultVoice,
+          speakBin,
+          speakRoot,
+          sourcePath: enginesPath,
+          voices
+        };
+      }
+    } catch {
+      // fall back to voices.yaml below
+    }
   }
 
   const voicesPath = path.join(speakRoot, 'voices.yaml');
@@ -222,7 +463,8 @@ function loadSpeakCatalog(options = {}) {
       activeEngine: engineKey,
       configEngine: config.engine,
       configPersona: config.persona,
-      kokoroUrl: config.kokoroUrl,
+      perEngineVoices: config.perEngineVoices,
+      kokoroUrl: config.ttsUrl || config.kokoroUrl,
       defaultPersona: parsed.defaultPersona || 'puck',
       speakBin,
       speakRoot,
@@ -235,7 +477,8 @@ function loadSpeakCatalog(options = {}) {
       activeEngine: engineKey,
       configEngine: config.engine,
       configPersona: config.persona,
-      kokoroUrl: config.kokoroUrl,
+      perEngineVoices: config.perEngineVoices,
+      kokoroUrl: config.ttsUrl || config.kokoroUrl,
       defaultPersona: config.persona || 'puck',
       speakBin,
       speakRoot,
@@ -355,7 +598,25 @@ function writeProjectBibleVoice(targetFolderOrBiblePath, voiceName) {
 }
 
 function cleanTrimmedVoice(val) {
-  return typeof val === 'string' && val.trim() ? val.trim().toLowerCase() : null;
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+function matchCatalogVoice(voices, activeEngine, rawWant) {
+  if (!rawWant) return null;
+  const want = rawWant.trim().toLowerCase();
+  const exact = voices.find((v) => v.id.toLowerCase() === want);
+  if (exact) return exact;
+  if (activeEngine === 'kokoro') {
+    for (const pfx of ['af_', 'am_', 'bf_', 'bm_', 'ef_', 'em_', 'ff_', 'hf_', 'hm_', 'if_', 'im_', 'jf_', 'jm_', 'pf_', 'pm_', 'zf_', 'zm_']) {
+      const hit = voices.find((v) => v.id.toLowerCase() === `${pfx}${want}`);
+      if (hit) return hit;
+    }
+  }
+  if (activeEngine === 'gcloud') {
+    const hit = voices.find((v) => v.id.toLowerCase() === `en-us-chirp3-hd-${want}`);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function resolveEffectiveVoice(params = {}) {
@@ -378,49 +639,72 @@ function resolveEffectiveVoice(params = {}) {
   const cleanConfig = cleanTrimmedVoice(configPersona);
   const cleanDefault = cleanTrimmedVoice(catalogDefault) || 'puck';
 
-  let voice = cleanDefault;
+  const defaultEntry = matchCatalogVoice(voices, activeEngine, cleanDefault) ||
+    voices.find((v) => !v.engines || v.engines.includes(activeEngine)) ||
+    null;
+  const engineDefaultId = defaultEntry ? defaultEntry.id : cleanDefault;
+
+  let rawChosen = engineDefaultId;
   let source = 'default';
   let sourceLabel = 'speak default';
 
   if (cleanSession) {
-    voice = cleanSession;
+    rawChosen = cleanSession;
     source = 'session-override';
     sourceLabel = 'window override';
   } else if (voicePolicy === 'override' && cleanSettingsOverride) {
-    voice = cleanSettingsOverride;
+    rawChosen = cleanSettingsOverride;
     source = 'settings-override';
     sourceLabel = 'settings override';
   } else if (voicePolicy !== 'defaultOnly' && cleanBible) {
-    voice = cleanBible;
+    rawChosen = cleanBible;
     source = 'project-bible';
     sourceLabel = '.project-bible.json';
   } else if (cleanFallback) {
-    voice = cleanFallback;
+    rawChosen = cleanFallback;
     source = 'fallback-setting';
     sourceLabel = voicePolicy === 'defaultOnly' ? 'fallback (bible ignored)' : 'fallback setting';
   } else if (cleanConfig) {
-    voice = cleanConfig;
-    source = 'speak-config';
-    sourceLabel = voicePolicy === 'defaultOnly' ? 'speak config (bible ignored)' : 'speak config';
+    // If config voice belongs to another engine and we have voices for activeEngine, fall back seamlessly!
+    const cfgHit = matchCatalogVoice(voices, activeEngine, cleanConfig);
+    if (cfgHit || voices.length === 0) {
+      rawChosen = cfgHit ? cfgHit.id : cleanConfig;
+      source = 'speak-config';
+      sourceLabel = voicePolicy === 'defaultOnly' ? 'speak config (bible ignored)' : 'speak config';
+    } else {
+      rawChosen = engineDefaultId;
+      source = 'default';
+      sourceLabel = `${activeEngine} default`;
+    }
   } else if (voicePolicy === 'defaultOnly') {
     source = 'default-only';
     sourceLabel = 'speak default (bible ignored)';
   }
 
-  const entry = voices.find((v) => v.id.toLowerCase() === voice);
-  const availableEngines = entry ? entry.engines : [];
-  const supportedOnEngine = entry ? entry.engines.includes(activeEngine) : true;
+  const entry = matchCatalogVoice(voices, activeEngine, rawChosen);
+  const voice = entry ? entry.id : rawChosen.toLowerCase();
+  const availableEngines = entry && Array.isArray(entry.engines) ? entry.engines : [];
+  const supportedOnEngine = entry
+    ? (!entry.engines || entry.engines.includes(activeEngine))
+    : (voices.length === 0 || voices.every((v) => v.engines && v.engines.length === 1 && v.engines[0] === activeEngine)
+      ? false
+      : true);
+
+  const effectivePlaybackVoice = supportedOnEngine ? voice : engineDefaultId;
 
   return {
     voice,
+    effectivePlaybackVoice,
     source,
     sourceLabel,
     isOverride: source === 'session-override' || source === 'settings-override',
     bibleIgnored: voicePolicy === 'defaultOnly',
-    bibleVoice: cleanBible,
+    bibleVoice: cleanBible ? cleanBible.toLowerCase() : null,
     glyph: entry && entry.glyph ? entry.glyph : '',
     style: entry && entry.style ? entry.style : '',
     intent: entry && entry.intent ? entry.intent : '',
+    isFavorite: Boolean(entry && entry.isFavorite),
+    isCustom: Boolean(entry && entry.isCustom),
     supportedOnEngine,
     availableEngines
   };
@@ -586,7 +870,10 @@ module.exports = {
   resolveSpeakBin,
   resolveSpeakRoot,
   readSpeakConfig,
+  readUserVoices,
+  toggleUserFavoriteVoice,
   parseVoicesYaml,
+  parseEnginesYaml,
   normalizeEngineKey,
   loadSpeakCatalog,
   findProjectBible,

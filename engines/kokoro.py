@@ -399,6 +399,23 @@ def download_file(url, dest_path, description):
         raise RuntimeError(f"download failed for {description}: {e}")
 
 
+def unpack_kokoro_realization(raw: str) -> tuple[str, float, str]:
+    """Unpack either a plain voice/blend spec ('af_river' or 'af_river:0.7,af_heart:0.3')
+    or a JSON custom-voice spec ({'base': 'af_river:0.7,af_heart:0.3', 'speed': 1.08, 'prefix': '...'})."""
+    s = raw.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            d = json.loads(s)
+            if isinstance(d, dict):
+                base = str(d.get("base") or d.get("voice") or "af_river").strip()
+                spd = max(0.5, min(2.0, float(d.get("speed") or 1.0)))
+                pfx = str(d.get("prefix") or "").strip()
+                return base, spd, pfx
+        except Exception:
+            pass
+    return s, 1.0, ""
+
+
 def parse_realization(realization):
     """Return a list of (voice, weight) pairs. A single voice id yields one pair
     with weight 1.0; a blend spec "v:w,v:w" yields one pair per component."""
@@ -421,14 +438,16 @@ def parse_realization(realization):
 
 
 def read_configured_kokoro_url() -> str:
-    """Resolve remote Kokoro server URL from env or ~/.config/speak/config."""
+    """Resolve remote TTS/Kokoro server URL from env or ~/.config/speak/config."""
     if os.environ.get("SPEAK_KOKORO_LOCAL", "").strip().lower() in ("1", "true", "yes", "on"):
         return ""
-    env_url = os.environ.get("SPEAK_KOKORO_URL", "").strip()
-    if env_url:
-        return "" if env_url.lower() in ("local", "off", "none", "false") else env_url
+    for env_k in ("SPEAK_TTS_URL", "SPEAK_KOKORO_URL"):
+        env_url = os.environ.get(env_k, "").strip()
+        if env_url:
+            return "" if env_url.lower() in ("local", "off", "none", "false") else env_url
     cfg_path = os.path.expanduser("~/.config/speak/config")
     if os.path.isfile(cfg_path):
+        found_kokoro = ""
         try:
             with open(cfg_path, encoding="utf-8") as fh:
                 for line in fh:
@@ -436,13 +455,15 @@ def read_configured_kokoro_url() -> str:
                     if not s or s.startswith("#") or "=" not in s:
                         continue
                     k, v = s.split("=", 1)
-                    if k.strip() == "kokoro_url":
-                        val = v.strip()
-                        if val.lower() in ("", "local", "off", "none", "false"):
-                            return ""
-                        return val
+                    k = k.strip()
+                    val = v.strip()
+                    if k == "tts_url":
+                        return "" if val.lower() in ("", "local", "off", "none", "false") else val
+                    if k == "kokoro_url":
+                        found_kokoro = "" if val.lower() in ("", "local", "off", "none", "false") else val
         except Exception:
             pass
+        return found_kokoro
     return ""
 
 
@@ -465,6 +486,7 @@ def try_remote_kokoro_http(
     out_wav: str,
     tokens_path: str,
     err_path: str,
+    speed: float = 1.0,
 ) -> bool:
     """Synthesize speech on a remote LAN/GPU Kokoro server (such as lumen).
     Supports both:
@@ -483,8 +505,8 @@ def try_remote_kokoro_http(
 
     parsed = urllib.parse.urlparse(base_url)
     host_short = (parsed.hostname or "remote").split(".")[0]
-    if host_short == "192":
-        host_short = "lumen" if parsed.hostname == "192.168.1.3" else (parsed.hostname or "remote")
+    if host_short.isdigit():
+        host_short = parsed.hostname or "remote"
 
     # Fast reachability probe (0.8s) so an asleep/offline GPU box falls back immediately
     health_info = {}
@@ -502,18 +524,24 @@ def try_remote_kokoro_http(
 
     # 1. Try native single-round-trip `speak` endpoint (/v1/speak/synthesize)
     synth_url = f"{base_url}/v1/speak/synthesize"
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("SPEAK_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     payload = json.dumps(
         {
+            "engine": "kokoro",
             "text": text,
+            "voice": realization,
             "realization": realization,
             "language_code": lang or "en-us",
-            "speed": 1.0,
+            "speed": speed,
         }
     ).encode("utf-8")
     req = urllib.request.Request(
         synth_url,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -591,13 +619,13 @@ def try_remote_kokoro_http(
                     "voice": voice_id,
                     "input": b_text,
                     "response_format": "wav",
-                    "speed": 1.0,
+                    "speed": speed,
                 }
             ).encode("utf-8")
             oa_req = urllib.request.Request(
                 speech_url,
                 data=oa_body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(oa_req, timeout=120.0) as oa_resp:
@@ -657,7 +685,7 @@ def main():
                    help="locale supplied by the driver (never inferred here)")
     p.add_argument("--model", default=None, help="optional; ignored (kokoro uses its onnx model file)")
     p.add_argument("--kokoro-url", dest="kokoro_url", default=None,
-                   help="optional remote Kokoro server URL (e.g. http://192.168.1.3:2480)")
+                   help="optional remote TTS/Kokoro server URL (e.g. http://<host>:2480)")
     p.add_argument("--kokoro-local", dest="kokoro_local", action="store_true",
                    help="force local on-device Kokoro execution, ignoring kokoro_url")
     p.add_argument("--text", default=None, help="escape hatch; otherwise text is read from stdin")
@@ -683,31 +711,36 @@ def main():
     if not text.strip():
         fail("empty chunk text")
 
-    # 0. Off-computer GPU fast path (e.g. lumen over 10GbE) with automatic local fallback
+    base_realization, custom_speed, custom_prefix = unpack_kokoro_realization(args.realization)
+    if custom_prefix:
+        text = f"{custom_prefix} {text.strip()}"
+
+    # 0. Off-computer GPU fast path with automatic local fallback
     remote_url = "" if args.kokoro_local else (args.kokoro_url or read_configured_kokoro_url())
     if remote_url:
         if try_remote_kokoro_http(
             raw_url=remote_url,
             text=text.strip(),
-            realization=args.realization.strip(),
+            realization=base_realization,
             lang=args.language_code,
             out_wav=out,
             tokens_path=tokens_path,
             err_path=err_path,
+            speed=custom_speed,
         ):
             sys.exit(0)
 
     # 1. Local fast path: check if persistent Kokoro daemon is running
     sock_path = os.path.expanduser("~/.config/speak/kokoro.sock")
-    if os.path.exists(sock_path):
+    if os.path.exists(sock_path) and abs(custom_speed - 1.0) <= 0.01:
         try:
-            import socket, json
+            import socket
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(60.0)
             s.connect(sock_path)
             req = {
                 "text": text.strip(),
-                "realization": args.realization.strip(),
+                "realization": base_realization,
                 "output": out,
                 "language_code": args.language_code
             }
@@ -757,9 +790,9 @@ def main():
     # auto-normalized weighted sum of style vectors (N-voice, generalizing the old
     # hardcoded 0.5/0.5 adam-michael case).
     try:
-        components = parse_realization(args.realization)
+        components = parse_realization(base_realization)
     except Exception as e:
-        fail(f"bad realization {args.realization!r}: {e}")
+        fail(f"bad realization {base_realization!r}: {e}")
 
     try:
         if len(components) == 1 and components[0][1] == 1.0:
@@ -785,7 +818,7 @@ def main():
     # Synthesize with per-clause timing and Markdown cleaning.
     try:
         samples, sample_rate, timing_meta = synthesize_with_timings(
-            kokoro, text, voice_arg=voice_arg, speed=1.0, lang=lang
+            kokoro, text, voice_arg=voice_arg, speed=custom_speed, lang=lang
         )
     except Exception as e:
         fail(f"synthesis failed: {e}")

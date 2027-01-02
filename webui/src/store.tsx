@@ -12,6 +12,7 @@ import { retain, sendOsc, subscribeOsc } from "exoskeleton/osc";
 import { buildTeleprompterModel, type TeleprompterModel } from "./teleprompter";
 import type {
   ConsoleLogEntry,
+  CustomVoiceSaveInput,
   EmphasisMode,
   PlaybackTarget,
   QueueCounts,
@@ -19,10 +20,12 @@ import type {
   QueueItem,
   QueuePayload,
   SpeakSchema,
+  SpeakVoice,
   ViewMode,
 } from "./types";
 
 const POS_STORAGE_KEY = "speak-queue-positions-v1";
+const ENGINE_VOICES_STORAGE_KEY = "speak-per-engine-voice-v1";
 
 retain("/speak/voice/select");
 retain("/speak/synthesize/state");
@@ -39,9 +42,14 @@ export interface SynthesizeRequest {
 
 export interface SpeakStoreValue {
   schema: SpeakSchema | null;
+  refreshSchema: (forceRemote?: boolean) => Promise<SpeakSchema | null>;
   selectedEngine: string;
   selectedVoice: string;
   setEngineAndVoice: (engine: string, voice?: string) => void;
+  getVoicesForEngine: (engine: string) => SpeakVoice[];
+  toggleFavoriteVoice: (engine: string, voiceId: string) => Promise<void>;
+  saveCustomVoice: (input: CustomVoiceSaveInput) => Promise<string | null>;
+  removeCustomVoice: (name: string) => Promise<boolean>;
   emphasis: EmphasisMode;
   setEmphasis: (m: EmphasisMode) => void;
   viewMode: ViewMode;
@@ -85,7 +93,7 @@ export function useSpeakStore(): SpeakStoreValue {
 export function SpeakProvider({ children }: { children: ReactNode }) {
   const [schema, setSchema] = useState<SpeakSchema | null>(null);
   const [selectedEngine, setSelectedEngine] = useState<string>("kokoro");
-  const [selectedVoice, setSelectedVoice] = useState<string>("river");
+  const [selectedVoice, setSelectedVoice] = useState<string>("af_river");
   const [emphasis, setEmphasis] = useState<EmphasisMode>("bold");
   const [viewMode, setViewMode] = useState<ViewMode>("scroll");
 
@@ -105,6 +113,7 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const localPositionsRef = useRef<Record<string, number>>({});
+  const perEngineVoiceRef = useRef<Record<string, string>>({});
   const activeIdRef = useRef<string | null>(null);
   const queueItemsRef = useRef<QueueItem[]>([]);
   const lastSyncedAtRef = useRef<number>(0);
@@ -121,6 +130,10 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
       const saved = localStorage.getItem(POS_STORAGE_KEY);
       if (saved) {
         localPositionsRef.current = JSON.parse(saved) || {};
+      }
+      const savedVoices = localStorage.getItem(ENGINE_VOICES_STORAGE_KEY);
+      if (savedVoices) {
+        perEngineVoiceRef.current = JSON.parse(savedVoices) || {};
       }
     } catch {
       // ignore storage errors
@@ -306,24 +319,167 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
     [applyQueuePayload, selectQueueItem],
   );
 
+  const extractVoicesForEngine = useCallback((s: SpeakSchema | null, engineId: string): SpeakVoice[] => {
+    if (!s) return [];
+    const direct = s.voices_by_engine?.[engineId];
+    if (direct && direct.length > 0) return direct;
+    return s.personas
+      .filter((p) => p.realizations.includes(engineId))
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        engine: engineId,
+        language_code: "en-us",
+        style: p.style,
+        description: p.intent,
+        is_favorite: Boolean(p.is_favorite),
+        is_custom: Boolean(p.is_custom),
+        glyph: p.glyph,
+        ansi_color: p.ansi_color,
+        hex_color: p.hex_color,
+      }));
+  }, []);
+
+  const getVoicesForEngine = useCallback(
+    (engineId: string): SpeakVoice[] => extractVoicesForEngine(schema, engineId),
+    [extractVoicesForEngine, schema],
+  );
+
+  const pickBestVoiceForEngine = useCallback(
+    (s: SpeakSchema | null, engineId: string, candidate?: string): string => {
+      const available = extractVoicesForEngine(s, engineId);
+      if (available.length === 0) return candidate || "af_river";
+
+      const matchId = (want?: string) => {
+        if (!want) return undefined;
+        const low = want.toLowerCase();
+        return (
+          available.find((v) => v.id.toLowerCase() === low) ||
+          (engineId === "kokoro"
+            ? available.find((v) => v.id.toLowerCase() === `af_${low}` || v.id.toLowerCase() === `am_${low}` || v.id.toLowerCase() === `bf_${low}` || v.id.toLowerCase() === `bm_${low}`)
+            : undefined)
+        );
+      };
+
+      const direct = matchId(candidate);
+      if (direct) return direct.id;
+
+      const remembered = matchId(perEngineVoiceRef.current[engineId]);
+      if (remembered) return remembered.id;
+
+      const cfgPerEngine = matchId(s?.user_config?.[`voice.${engineId}`]);
+      if (cfgPerEngine) return cfgPerEngine.id;
+
+      const fav = available.find((v) => v.is_favorite);
+      if (fav) return fav.id;
+
+      const engMeta = s?.engines.find((e) => e.id === engineId);
+      const engDef = matchId(engMeta?.default_voice || engMeta?.default_persona);
+      if (engDef) return engDef.id;
+
+      return available[0].id;
+    },
+    [extractVoicesForEngine],
+  );
+
   const setEngineAndVoice = useCallback(
     (nextEngine: string, requestedVoice?: string) => {
       setSelectedEngine(nextEngine);
-      let nextVoice = requestedVoice ?? selectedVoice;
-      if (schema) {
-        const available = schema.personas.filter((p) => p.realizations.includes(nextEngine));
-        if (available.length > 0 && !available.some((p) => p.id === nextVoice)) {
-          const river = available.find((p) => p.id === "river");
-          nextVoice = river ? "river" : available[0].id;
-        }
-      }
+      const nextVoice = pickBestVoiceForEngine(schema, nextEngine, requestedVoice);
       setSelectedVoice(nextVoice);
+      perEngineVoiceRef.current[nextEngine] = nextVoice;
+      try {
+        localStorage.setItem(ENGINE_VOICES_STORAGE_KEY, JSON.stringify(perEngineVoiceRef.current));
+      } catch {
+        // ignore storage errors
+      }
       void sendOsc("/speak/voice/select", [
         { type: "string", value: nextEngine },
         { type: "string", value: nextVoice },
       ]);
     },
-    [schema, selectedVoice],
+    [pickBestVoiceForEngine, schema],
+  );
+
+  const refreshSchema = useCallback(
+    async (forceRemote = false): Promise<SpeakSchema | null> => {
+      try {
+        const url = forceRemote ? "/api/schema?refresh=true" : "/api/schema";
+        const resp = await fetch(url);
+        if (!resp.ok) return null;
+        const data = (await resp.json()) as SpeakSchema;
+        setSchema(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const toggleFavoriteVoice = useCallback(
+    async (engine: string, voiceId: string) => {
+      if (!engine || !voiceId) return;
+      try {
+        const resp = await fetch("/api/voices/favorite", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ engine, voice: voiceId }),
+        });
+        if (resp.ok) {
+          await refreshSchema(false);
+        }
+      } catch {
+        // ignore network error
+      }
+    },
+    [refreshSchema],
+  );
+
+  const saveCustomVoice = useCallback(
+    async (input: CustomVoiceSaveInput): Promise<string | null> => {
+      const resp = await fetch("/api/voices/custom", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { detail?: string };
+          if (errJson.detail) detail = errJson.detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(detail);
+      }
+      const payload = (await resp.json()) as { custom_voice?: { id?: string; engine?: string } };
+      const newId = payload.custom_voice?.id || null;
+      const updated = await refreshSchema(false);
+      if (newId && updated) {
+        setSelectedEngine(input.engine);
+        setSelectedVoice(newId);
+        perEngineVoiceRef.current[input.engine] = newId;
+      }
+      return newId;
+    },
+    [refreshSchema],
+  );
+
+  const removeCustomVoice = useCallback(
+    async (name: string): Promise<boolean> => {
+      const resp = await fetch(`/api/voices/custom/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+      if (!resp.ok) return false;
+      const updated = await refreshSchema(false);
+      if (updated && selectedVoice.toLowerCase() === name.toLowerCase()) {
+        const fallback = pickBestVoiceForEngine(updated, selectedEngine);
+        setSelectedVoice(fallback);
+      }
+      return true;
+    },
+    [pickBestVoiceForEngine, refreshSchema, selectedEngine, selectedVoice],
   );
 
   useEffect(() => {
@@ -335,13 +491,15 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
           const data = (await resp.json()) as SpeakSchema;
           setSchema(data);
           const cfgEngine = data.user_config?.engine || "kokoro";
-          const cfgVoice = data.user_config?.persona || "river";
+          const cfgVoice =
+            data.user_config?.[`voice.${cfgEngine}`] ||
+            data.user_config?.voice ||
+            data.user_config?.persona ||
+            "";
           setSelectedEngine(cfgEngine);
-          const available = data.personas.filter((p) => p.realizations.includes(cfgEngine));
-          const validVoice = available.some((p) => p.id === cfgVoice)
-            ? cfgVoice
-            : available.find((p) => p.id === "river")?.id || available[0]?.id || cfgVoice;
+          const validVoice = pickBestVoiceForEngine(data, cfgEngine, cfgVoice);
           setSelectedVoice(validVoice);
+          perEngineVoiceRef.current[cfgEngine] = validVoice;
           if (data.user_config?.emphasis) {
             setEmphasis(data.user_config.emphasis as EmphasisMode);
           }
@@ -359,7 +517,7 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [refreshQueue]);
+  }, [pickBestVoiceForEngine, refreshQueue]);
 
   const togglePlayPause = useCallback(() => {
     const audio = audioRef.current;
@@ -722,9 +880,14 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
   const value = useMemo<SpeakStoreValue>(
     () => ({
       schema,
+      refreshSchema,
       selectedEngine,
       selectedVoice,
       setEngineAndVoice,
+      getVoicesForEngine,
+      toggleFavoriteVoice,
+      saveCustomVoice,
+      removeCustomVoice,
       emphasis,
       setEmphasis,
       viewMode,
@@ -774,17 +937,22 @@ export function SpeakProvider({ children }: { children: ReactNode }) {
       queueFilter,
       queueItems,
       refreshQueue,
+      refreshSchema,
+      removeCustomVoice,
       restartTrack,
       runSubcommand,
       runSynthesize,
+      saveCustomVoice,
       schema,
       seekTo,
       selectQueueItem,
       selectedEngine,
       selectedVoice,
       setEngineAndVoice,
+      getVoicesForEngine,
       teleprompter,
       terminalStatus,
+      toggleFavoriteVoice,
       toggleItemPlayed,
       togglePlayPause,
       viewMode,

@@ -98,6 +98,7 @@ body,
 }
 
 .speak-select,
+.speak-input,
 .speak-textarea,
 .speak-btn {
   font-family: var(--speak-font-prose);
@@ -108,6 +109,97 @@ body,
   border-radius: 7px;
   padding: 0.42rem 0.6rem;
   transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.1s ease;
+}
+
+.speak-input {
+  min-height: 34px;
+  width: 100%;
+}
+
+.speak-voice-picker-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.36rem;
+  min-width: 0;
+}
+
+.speak-voice-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.speak-star-btn {
+  min-width: 38px;
+  min-height: 38px;
+  border-radius: 7px;
+  border: 1px solid var(--speak-border);
+  background: var(--speak-bg-elevated);
+  color: var(--speak-muted);
+  font-size: 1.08rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.speak-star-btn:hover {
+  border-color: var(--speak-amber);
+  color: var(--speak-amber);
+}
+
+.speak-star-btn.is-starred {
+  border-color: var(--speak-amber);
+  color: var(--speak-amber);
+  background: color-mix(in srgb, var(--speak-amber) 16%, var(--speak-bg-inset));
+}
+
+.speak-voice-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.speak-voice-desc {
+  font-size: 0.8rem;
+  color: var(--speak-muted);
+  line-height: 1.38;
+  padding: 0.25rem 0.55rem;
+  border-left: 2px solid color-mix(in srgb, var(--speak-cyan) 45%, transparent);
+  background: rgba(6, 9, 17, 0.55);
+  border-radius: 0 5px 5px 0;
+}
+
+.speak-builder-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.65rem 0.72rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--speak-lavender) 40%, var(--speak-border));
+  background: var(--speak-bg-elevated);
+}
+
+.speak-builder-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.55rem;
+}
+
+@media (max-width: 460px) {
+  .speak-builder-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.speak-save-voice-btn {
+  border-color: var(--speak-lavender);
+  color: var(--speak-lavender);
+  background: color-mix(in srgb, var(--speak-lavender) 15%, var(--speak-bg-inset));
+  font-weight: 700;
 }
 
 .speak-select {

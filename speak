@@ -162,203 +162,38 @@ PYEOF
 }
 
 # ── Startup validation gate (fail loud, exit nonzero) ────────────────
-# Validates BOTH yaml files against the target.v2 schema invariants. Any
-# unknown engine/persona/capability/blend-voice/model, or any structural
-# violation, errors and exits nonzero. The driver MUST NOT contain a
-# "default realization" or "nearest-voice" path; this gate is what keeps the
-# data honest. (key-design-move: DATA out of CODE with a fail-loud gate)
 validate_data() {
   local report
-  if ! report="$("$PYTHON" - "$VOICES_YAML" "$ENGINES_YAML" <<'PYEOF'
-import sys, yaml
-
-voices_path, engines_path = sys.argv[1], sys.argv[2]
-errors = []
-
-def load(path, label):
-    try:
-        with open(path) as fh:
-            return yaml.safe_load(fh)
-    except FileNotFoundError:
-        errors.append(f"{label} not found at {path}")
-    except yaml.YAMLError as e:
-        errors.append(f"{label} is not valid YAML: {e}")
-    return None
-
-engines = load(engines_path, "engines.yaml")
-voices = load(voices_path, "voices.yaml")
-if errors:
-    print("\n".join(errors)); sys.exit(2)
-
-VALID_ENGINES = {"gemini", "gcloud", "kokoro", "bark"}
-VALID_FORMATS = {"pcm-s16le-24k-mono", "linear16", "wav"}
-VALID_BILLING = {"tokens", "characters", "none"}
-
-# ---- engines.yaml ----
-if not isinstance(engines, dict):
-    errors.append("engines.yaml: top-level must be a mapping")
-else:
-    opt = engines.get("optimizer")
-    if not isinstance(opt, dict):
-        errors.append("engines.yaml: missing top-level `optimizer` section")
-    else:
-        for k in ("model", "auth", "provides_capability"):
-            if k not in opt:
-                errors.append(f"engines.yaml: optimizer missing `{k}`")
-        if opt.get("provides_capability") != "audio-tags":
-            errors.append("engines.yaml: optimizer.provides_capability must be `audio-tags`")
-        provs = opt.get("providers")
-        if provs is not None and not isinstance(provs, dict):
-            errors.append("engines.yaml: optimizer.providers must be a mapping")
-
-    eng = engines.get("engines")
-    if not isinstance(eng, dict):
-        errors.append("engines.yaml: missing `engines` mapping")
-    else:
-        keys = set(eng.keys())
-        if keys != VALID_ENGINES:
-            errors.append(f"engines.yaml: engines must be exactly {sorted(VALID_ENGINES)}, got {sorted(keys)}")
-        for name, e in eng.items():
-            if not isinstance(e, dict):
-                errors.append(f"engines.yaml: engine `{name}` must be a mapping"); continue
-            for f in ("label","deployment","auth","capabilities","default_model","models",
-                      "output_format","needs_transcode","billing_unit","max_in_flight",
-                      "default_persona","preconditions"):
-                if f not in e:
-                    errors.append(f"engines.yaml: engine `{name}` missing field `{f}`")
-            # `endpoint` is load-bearing for cloud engines (read at optimize/synth
-            # time); offline engines (kokoro) legitimately have none.
-            if e.get("deployment") == "cloud-api" and not e.get("endpoint"):
-                errors.append(f"engines.yaml: cloud engine `{name}` missing `endpoint`")
-            caps = e.get("capabilities")
-            if not isinstance(caps, list):
-                errors.append(f"engines.yaml: engine `{name}`.capabilities must be a list")
-            else:
-                for c in caps:
-                    if c != "audio-tags":
-                        errors.append(f"engines.yaml: engine `{name}` has unknown capability `{c}`")
-            if e.get("output_format") not in VALID_FORMATS:
-                errors.append(f"engines.yaml: engine `{name}`.output_format `{e.get('output_format')}` not in {sorted(VALID_FORMATS)}")
-            if e.get("billing_unit") not in VALID_BILLING:
-                errors.append(f"engines.yaml: engine `{name}`.billing_unit `{e.get('billing_unit')}` not in {sorted(VALID_BILLING)}")
-            mif = e.get("max_in_flight")
-            if not isinstance(mif, int) or mif < 1:
-                errors.append(f"engines.yaml: engine `{name}`.max_in_flight must be int >= 1")
-            models = e.get("models")
-            if not isinstance(models, dict):
-                errors.append(f"engines.yaml: engine `{name}`.models must be a mapping")
-            elif e.get("default_model") not in models:
-                errors.append(f"engines.yaml: engine `{name}`.default_model `{e.get('default_model')}` not a key of models")
-            dp = e.get("default_persona")
-            # cross-checked against personas below
-            e["_default_persona"] = dp
-
-# kokoro native_voices sanity (locale lookup data, not bf_/bm_ prefix)
-kokoro = (engines or {}).get("engines", {}).get("kokoro", {}) if isinstance(engines, dict) else {}
-native = kokoro.get("native_voices", {}) if isinstance(kokoro, dict) else {}
-if not isinstance(native, dict) or not native:
-    errors.append("engines.yaml: kokoro.native_voices must be a non-empty mapping")
-
-# ---- voices.yaml ----
-persona_ids = set()
-if not isinstance(voices, dict):
-    errors.append("voices.yaml: top-level must be a mapping")
-else:
-    dp = voices.get("default_persona")
-    personas = voices.get("personas")
-    if not isinstance(personas, dict) or not personas:
-        errors.append("voices.yaml: missing `personas` mapping")
-    else:
-        persona_ids = set(personas.keys())
-        if dp not in persona_ids:
-            errors.append(f"voices.yaml: default_persona `{dp}` is not a defined persona")
-        default_flagged = [pid for pid,p in personas.items() if isinstance(p,dict) and p.get("default")]
-        if len(default_flagged) > 1:
-            errors.append(f"voices.yaml: more than one persona marked default: {default_flagged}")
-        for pid, p in personas.items():
-            if pid != pid.lower():
-                errors.append(f"voices.yaml: persona id `{pid}` must be lowercase")
-            if not isinstance(p, dict):
-                errors.append(f"voices.yaml: persona `{pid}` must be a mapping"); continue
-            for f in ("style","glyph","color"):
-                if f not in p:
-                    errors.append(f"voices.yaml: persona `{pid}` missing `{f}`")
-            reals = p.get("realizations")
-            if not isinstance(reals, dict) or not reals:
-                errors.append(f"voices.yaml: persona `{pid}` has no realizations")
-                continue
-            for ek, r in reals.items():
-                if ek not in VALID_ENGINES:
-                    errors.append(f"voices.yaml: persona `{pid}` realization names unknown engine `{ek}`")
-                    continue
-                if not isinstance(r, dict):
-                    errors.append(f"voices.yaml: persona `{pid}`.{ek} must be a mapping"); continue
-                has_voice = "voice" in r
-                has_blend = "blend" in r
-                if ek == "kokoro":
-                    if has_voice == has_blend:
-                        errors.append(f"voices.yaml: persona `{pid}`.kokoro must have EXACTLY one of voice|blend")
-                    if has_blend:
-                        blend = r["blend"]
-                        if not isinstance(blend, list) or not blend:
-                            errors.append(f"voices.yaml: persona `{pid}`.kokoro.blend must be a non-empty list")
-                        else:
-                            for comp in blend:
-                                if not isinstance(comp, dict) or "voice" not in comp or "weight" not in comp:
-                                    errors.append(f"voices.yaml: persona `{pid}`.kokoro.blend component needs voice+weight")
-                                elif native and comp["voice"] not in native:
-                                    errors.append(f"voices.yaml: persona `{pid}`.kokoro.blend voice `{comp['voice']}` not in engines.yaml native_voices")
-                    elif has_voice and native and r["voice"] not in native:
-                        errors.append(f"voices.yaml: persona `{pid}`.kokoro.voice `{r['voice']}` not in engines.yaml native_voices")
-                else:
-                    if not has_voice:
-                        errors.append(f"voices.yaml: persona `{pid}`.{ek} missing `voice`")
-
-# cross-check each engine.default_persona realizes itself (coverage invariant)
-if isinstance(engines, dict) and persona_ids:
-    for name, e in engines.get("engines", {}).items():
-        dp = e.get("_default_persona") if isinstance(e, dict) else None
-        if dp is None:
-            continue
-        p = (voices or {}).get("personas", {}).get(dp)
-        if not isinstance(p, dict):
-            errors.append(f"coverage: engine `{name}` default_persona `{dp}` is not a defined persona")
-        elif name not in (p.get("realizations") or {}):
-            errors.append(f"coverage: engine `{name}` default_persona `{dp}` has no `{name}` realization")
-
-if errors:
-    print("\n".join(errors)); sys.exit(2)
-PYEOF
-)"; then
+  if ! report="$("$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" validate --engines-yaml "$ENGINES_YAML")"; then
     err "Data validation failed:"
     while IFS= read -r line; do
       [[ -z "$line" ]] && continue
       echo -e "  ${DIM}${line}${RESET}" >&2
     done <<< "$report"
-    echo -e "${DIM}Fix voices.yaml / engines.yaml and retry.${RESET}" >&2
+    echo -e "${DIM}Fix engines.yaml and retry.${RESET}" >&2
     exit 1
   fi
 }
 
 # ── Config management ────────────────────────────────────────────────
-# New schema keys: engine, persona, model_overrides.<engine>, optimizer_provider, optimizer_model.
-# Comment-tolerant key=value reader (behavior #13a). Defaults sourced from data.
 load_config() {
   CFG_ENGINE=""
+  CFG_VOICE=""
   CFG_PERSONA=""
   CFG_OPTIMIZER_PROVIDER=""
   CFG_OPTIMIZER_MODEL=""
   CFG_DAEMON_PROMPT=""
   CFG_WAIT_FOR_KEY="true"
+  CFG_TTS_URL=""
   CFG_KOKORO_URL=""
   CFG_EMPHASIS=""
   CFG_VIEW=""
-  # Per-engine model overrides stored as model_overrides.<engine>=<model>.
-  # Kept as plain scalars (bash 3.2-compatible; no associative arrays) since
-  # there are exactly four known engines.
   CFG_MODEL_OVERRIDE_gemini=""
   CFG_MODEL_OVERRIDE_gcloud=""
   CFG_MODEL_OVERRIDE_kokoro=""
+  CFG_MODEL_OVERRIDE_phonon=""
+  CFG_MODEL_OVERRIDE_s2_pro=""
+  CFG_MODEL_OVERRIDE_drama_3=""
   CFG_MODEL_OVERRIDE_bark=""
   if [[ -f "$CONFIG_FILE" ]]; then
     while IFS='=' read -r key value; do
@@ -367,23 +202,29 @@ load_config() {
       value=$(echo "$value" | xargs)
       case "$key" in
         engine) CFG_ENGINE="$value" ;;
+        voice) CFG_VOICE="$value" ;;
         persona) CFG_PERSONA="$value" ;;
         optimizer_provider) CFG_OPTIMIZER_PROVIDER="$value" ;;
         optimizer_model) CFG_OPTIMIZER_MODEL="$value" ;;
         daemon_prompt|prompt_daemon) CFG_DAEMON_PROMPT="$value" ;;
         wait_for_key|wait) CFG_WAIT_FOR_KEY="$value" ;;
+        tts_url) CFG_TTS_URL="$value" ;;
         kokoro_url|kokoro_host) CFG_KOKORO_URL="$value" ;;
         emphasis) CFG_EMPHASIS="$value" ;;
         view) CFG_VIEW="$value" ;;
         model_overrides.gemini) CFG_MODEL_OVERRIDE_gemini="$value" ;;
         model_overrides.gcloud) CFG_MODEL_OVERRIDE_gcloud="$value" ;;
         model_overrides.kokoro) CFG_MODEL_OVERRIDE_kokoro="$value" ;;
+        model_overrides.phonon) CFG_MODEL_OVERRIDE_phonon="$value" ;;
+        model_overrides.s2-pro) CFG_MODEL_OVERRIDE_s2_pro="$value" ;;
+        model_overrides.drama-3) CFG_MODEL_OVERRIDE_drama_3="$value" ;;
         model_overrides.bark) CFG_MODEL_OVERRIDE_bark="$value" ;;
       esac
     done < "$CONFIG_FILE"
   fi
-  # Defaults pulled from the validated data files.
-  DATA_DEFAULT_PERSONA="$(yaml_query "$VOICES_YAML" 'd.get("default_persona","puck")')"
+  [[ -z "$CFG_TTS_URL" && -n "$CFG_KOKORO_URL" ]] && CFG_TTS_URL="$CFG_KOKORO_URL"
+  [[ -z "$CFG_VOICE" && -n "$CFG_PERSONA" ]] && CFG_VOICE="$CFG_PERSONA"
+  DATA_DEFAULT_PERSONA="af_river"
   OPTIMIZER_DEFAULT_PROVIDER="$(yaml_query "$ENGINES_YAML" 'd.get("optimizer",{}).get("default_provider","gemini")')"
   OPTIMIZER_PROVIDER="${CFG_OPTIMIZER_PROVIDER:-$OPTIMIZER_DEFAULT_PROVIDER}"
 
@@ -395,7 +236,6 @@ load_config() {
     [[ -n "$or_def" ]] && OPTIMIZER_MODEL="$or_def"
   fi
 
-  # Auto-detection: if model slug contains "/" and provider was not explicitly configured, infer openrouter
   if [[ -z "$CFG_OPTIMIZER_PROVIDER" && "$OPTIMIZER_MODEL" == *"/"* ]]; then
     OPTIMIZER_PROVIDER="openrouter"
   fi
@@ -475,181 +315,51 @@ PYEOF
 # (We accept legacy `use_cloud` too — a real on-disk config still carries it.)
 migrate_config() {
   [[ -f "$CONFIG_FILE" ]] || return 0
-  # Quick scan: do any legacy keys exist?
   local has_legacy=false
   while IFS='=' read -r k _; do
     k=$(echo "$k" | xargs)
     case "$k" in
-      voice|tts_model|optimize_model|use_gcloud|use_cloud) has_legacy=true ;;
+      tts_model|optimize_model|use_gcloud|use_cloud) has_legacy=true ;;
     esac
   done < "$CONFIG_FILE"
   [[ "$has_legacy" == false ]] && return 0
 
-  info "migrating ~/.config/speak/config to the new schema…"
-
-  # Read raw legacy values.
-  local L_VOICE="" L_TTS_MODEL="" L_OPTIMIZE_MODEL="" L_GCLOUD=""
+  local L_TTS_MODEL="" L_OPTIMIZE_MODEL="" L_GCLOUD=""
   while IFS='=' read -r key value; do
     [[ -z "$key" || "$key" == \#* ]] && continue
     key=$(echo "$key" | xargs); value=$(echo "$value" | xargs)
     case "$key" in
-      voice) L_VOICE="$value" ;;
       tts_model) L_TTS_MODEL="$value" ;;
       optimize_model) L_OPTIMIZE_MODEL="$value" ;;
       use_gcloud|use_cloud) L_GCLOUD="$value" ;;
     esac
   done < "$CONFIG_FILE"
 
-  # use_gcloud/use_cloud → engine (error on unmappable)
   if [[ -n "$L_GCLOUD" ]]; then
     case "$(tolower "$L_GCLOUD")" in
       true)  save_config_value "engine" "gcloud" ;;
       false) save_config_value "engine" "gemini" ;;
-      *) err "config migration: cannot map use_gcloud='${L_GCLOUD}' (expected true|false)"; exit 1 ;;
     esac
     delete_config_value "use_gcloud"
     delete_config_value "use_cloud"
   fi
-
-  # voice=Puck → persona: puck (lowercase-normalize; FAIL if no matching persona)
-  if [[ -n "$L_VOICE" ]]; then
-    local pid; pid="$(tolower "$L_VOICE")"
-    if [[ "$(persona_exists "$pid"; echo $?)" != "0" ]]; then
-      err "config migration: voice='${L_VOICE}' has no matching persona in voices.yaml"
-      exit 1
-    fi
-    save_config_value "persona" "$pid"
-    delete_config_value "voice"
-  fi
-
-  # tts_model=X → model_overrides.gemini=X (the legacy tts_model was Gemini's)
   if [[ -n "$L_TTS_MODEL" ]]; then
     save_config_value "model_overrides.gemini" "$L_TTS_MODEL"
     delete_config_value "tts_model"
   fi
-
-  # optimize_model=X → optimizer_model: X
   if [[ -n "$L_OPTIMIZE_MODEL" ]]; then
     save_config_value "optimizer_model" "$L_OPTIMIZE_MODEL"
     delete_config_value "optimize_model"
   fi
-
-  info "migration complete."
-  # Reload so the rest of the run sees the migrated values.
   load_config
 }
 
-# ── Persona / engine resolution ──────────────────────────────────────
-# Returns 0 if a persona id (already lowercased) exists.
-persona_exists() {
-  local pid="$1"
-  local hit
-  hit="$(yaml_query "$VOICES_YAML" "1 if '${pid}' in (d.get('personas') or {}) else 0")"
-  [[ "$hit" == "1" ]]
-}
-
-# Canonical persona id from any-case input. Echoes lowercase id, returns 0 if
-# it exists, else returns 1. (behavior #14 — case-insensitive lookup.)
-canonical_persona() {
-  local want; want="$(tolower "$1")"
-  if persona_exists "$want"; then
-    printf '%s' "$want"
-    return 0
-  fi
-  # Allow raw Kokoro prefix lookup (e.g. af_bella -> bella, am_adam -> adam)
-  local stripped="$want"
-  for pfx in af_ am_ bf_ bm_ ef_ em_ ff_ hf_ hm_ if_ im_ jf_ jm_ pf_ pm_ zf_ zm_; do
-    if [[ "$want" == "$pfx"* ]]; then
-      stripped="${want#"$pfx"}"
-      if persona_exists "$stripped"; then
-        printf '%s' "$stripped"
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-# Validate an engine id.
+# ── Engine & native voice resolution (`voice_catalog.py`) ────────────
 engine_exists() {
   local e="$1"
-  case "$e" in gemini|gcloud|kokoro|bark) return 0 ;; *) return 1 ;; esac
+  case "$e" in kokoro|phonon|s2-pro|drama-3|gemini|gcloud|bark) return 0 ;; *) return 1 ;; esac
 }
 
-# Engines that DO realize a given persona (space-separated). For the
-# hard-error message and the coverage grid.
-engines_realizing() {
-  local pid="$1"
-  yaml_query "$VOICES_YAML" "sorted((d['personas']['${pid}'].get('realizations') or {}).keys())"
-}
-
-# Does <engine> realize <persona>?
-has_realization() {
-  local pid="$1" engine="$2"
-  local hit
-  hit="$(yaml_query "$VOICES_YAML" "1 if '${engine}' in (d['personas']['${pid}'].get('realizations') or {}) else 0")"
-  [[ "$hit" == "1" ]]
-}
-
-# Persona display fields: style|glyph|color
-persona_fields() {
-  local pid="$1"
-  yaml_query "$VOICES_YAML" "'%s|%s|%s' % (d['personas']['${pid}'].get('style',''), d['personas']['${pid}'].get('glyph','?'), d['personas']['${pid}'].get('color','37'))"
-}
-
-# Resolve (persona, engine) → a realization spec the adapter understands.
-# Echoes (one per line):
-#   line 1: REALIZATION   (gemini: voice name; gcloud: full Chirp3 name;
-#                          kokoro: voice id OR blend spec "v:w,v:w")
-#   line 2: LANGUAGE_CODE (may be empty)
-#   line 3: BADGE_NAME    (human label of what was ACTUALLY rendered)
-# HARD ERROR (no fallback) is enforced by the caller via has_realization.
-# (sc:resolve-voice; key-design-move PERSONA/REALIZATION split.)
-resolve_realization() {
-  local pid="$1" engine="$2"
-  "$PYTHON" - "$VOICES_YAML" "$ENGINES_YAML" "$pid" "$engine" <<'PYEOF'
-import sys, yaml
-vpath, epath, pid, engine = sys.argv[1:5]
-with open(vpath) as fh: voices = yaml.safe_load(fh)
-with open(epath) as fh: engines = yaml.safe_load(fh)
-r = voices["personas"][pid]["realizations"][engine]
-native = (engines["engines"].get("kokoro") or {}).get("native_voices", {})
-
-realization = ""
-lang = ""
-badge = ""
-
-if engine == "kokoro":
-    if "blend" in r:
-        comps = r["blend"]
-        pairs = []
-        # locale from the FIRST component's native_voices entry (all components
-        # of a blend share a locale family in our data); never inferred from
-        # the bf_/bm_ string prefix.
-        first = comps[0]["voice"]
-        lang = (native.get(first, {}) or {}).get("language_code", "en-us")
-        for c in comps:
-            pairs.append("%s:%s" % (c["voice"], c["weight"]))
-        realization = ",".join(pairs)
-        names = "+".join(c["voice"] for c in comps)
-        badge = "%s blend" % names
-    else:
-        v = r["voice"]
-        realization = v
-        lang = (native.get(v, {}) or {}).get("language_code", "en-us")
-        badge = v
-else:
-    realization = r["voice"]
-    lang = r.get("language_code", "")
-    badge = r["voice"]
-
-print(realization)
-print(lang)
-print(badge)
-PYEOF
-}
-
-# Engine-level fields from engines.yaml.
 engine_field() {
   local engine="$1" field="$2"
   yaml_query "$ENGINES_YAML" "(d['engines']['${engine}'].get('${field}'))"
@@ -662,14 +372,9 @@ engine_has_audio_tags() {
   [[ "$hit" == "1" ]]
 }
 
-# Resolve a model: --model flag (key or literal) > model_overrides[engine] >
-# engines.yaml models.default. A flag value that matches a models.<key>
-# resolves to that key's id; otherwise it's treated as a literal id.
-# Echoes the concrete model id (may be empty string for engines like gcloud
-# whose models.default is null).
-# Read the per-engine model override scalar (bash 3.2 indirection).
 model_override_for() {
-  local engine="$1" var="CFG_MODEL_OVERRIDE_$1"
+  local safe="${1//-/_}"
+  local var="CFG_MODEL_OVERRIDE_${safe}"
   printf '%s' "${!var:-}"
 }
 
@@ -688,7 +393,6 @@ def emit(v):
     print("" if v is None else v)
 
 if flag:
-    # key match first, else literal id
     if flag in models:
         emit(models[flag])
     else:
@@ -700,113 +404,174 @@ else:
 PYEOF
 }
 
-# ── Voice/persona badge (names the REALIZATION actually rendered) ────
-# behavior #6: per-persona color+glyph identity; badge must show what was
-# actually rendered (kills the lying-badge bug, behavior #6 CRITICAL). We
-# print the persona glyph+name, and when the rendered realization differs
-# (e.g. kokoro blend, or gcloud's prefixed name), append it; when identical
-# (gemini Puck == persona Puck), collapse.
-print_persona_badge() {
-  local pid="$1" badge_name="${2:-}"
-  local fields style glyph color
-  fields="$(persona_fields "$pid")"
-  IFS='|' read -r style glyph color <<< "$fields"
-  # Persona display name = canonical-cap of the persona id (Title Case the id).
-  local pname; pname="$(printf '%s' "$pid" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
-  printf "\033[${color}m${glyph} ${pname}\033[0m"
-  # Collapse when the realization name equals the persona name (case-insensitive).
-  if [[ -n "$badge_name" && "$(tolower "$badge_name")" != "$(tolower "$pname")" ]]; then
+print_voice_badge() {
+  local vid="$1" badge_name="${2:-}" glyph="${3:-●}" color="${4:-36}"
+  printf "\033[${color}m${glyph} ${vid}\033[0m"
+  if [[ -n "$badge_name" && "$(tolower "$badge_name")" != "$(tolower "$vid")" ]]; then
     printf " ${DIM}→ ${badge_name}${RESET}"
   fi
 }
 
 # ── Subcommands ──────────────────────────────────────────────────────
-# `speak voices` — personas for the ACTIVE engine, marking realization;
-# unrealized shown dimmed with reason. `--all` = persona×engine coverage grid.
 cmd_voices() {
-  local show_all=false
-  [[ "${1:-}" == "--all" ]] && show_all=true
-
-  local active_engine="$ENGINE"
-  header
-  echo "" >&2
-
-  # default persona for the active-engine view
-  local default_persona="$DATA_DEFAULT_PERSONA"
-  [[ -n "$CFG_PERSONA" ]] && default_persona="$CFG_PERSONA"
-
-  if [[ "$show_all" == true ]]; then
-    echo -e "${BOLD}Persona × engine coverage${RESET}  ${DIM}(✓ realized · · unavailable)${RESET}" >&2
-    echo -e "${DIM}───────────────────────────────────────────────────────${RESET}" >&2
-    printf "  %-16s ${DIM}%-8s %-8s %-8s %-8s${RESET}\n" "persona" "gemini" "gcloud" "kokoro" "bark" >&2
-    # iterate personas in file order
-    local pid
-    while IFS= read -r pid; do
-      [[ -z "$pid" ]] && continue
-      local fields style glyph color
-      fields="$(persona_fields "$pid")"
-      IFS='|' read -r style glyph color <<< "$fields"
-      local g c k b
-      g="·"; c="·"; k="·"; b="·"
-      has_realization "$pid" gemini && g="✓"
-      has_realization "$pid" gcloud && c="✓"
-      has_realization "$pid" kokoro && k="✓"
-      has_realization "$pid" bark && b="✓"
-      printf "  \033[${color}m${glyph} %-14s\033[0m %-8s %-8s %-8s %-8s\n" "$pid" "$g" "$c" "$k" "$b" >&2
-    done < <(yaml_query "$VOICES_YAML" "list(d['personas'].keys())")
-    echo "" >&2
-    echo -e "${DIM}Active engine: ${active_engine}. Realizations are declared in voices.yaml.${RESET}" >&2
-    return
+  local target_engine="$ENGINE"
+  local -a vc_args=("list")
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) vc_args+=("--all"); shift ;;
+      --fav|--favorites|--liked) vc_args+=("--fav"); shift ;;
+      --custom|--modified) vc_args+=("--custom"); shift ;;
+      --refresh) vc_args+=("--refresh"); shift ;;
+      --json) vc_args+=("--json"); shift ;;
+      -e|--engine) target_engine="${2:-$ENGINE}"; shift 2 ;;
+      *)
+        if engine_exists "$1"; then
+          target_engine="$1"
+          shift
+        else
+          err "Unknown option or engine for 'speak voices': $1"
+          echo -e "${DIM}Usage: speak voices [engine] [--all] [--fav] [--custom] [--refresh]${RESET}" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+  vc_args+=("--engine" "$target_engine")
+  if [[ ! " ${vc_args[*]} " =~ " --json " ]]; then
+    header
   fi
-
-  local elabel; elabel="$(engine_field "$active_engine" label)"
-  echo -e "${BOLD}Personas for ${elabel}${RESET} ${DIM}(engine: ${active_engine})${RESET}" >&2
-  echo -e "${DIM}──────────────────────────────────${RESET}" >&2
-  local pid
-  while IFS= read -r pid; do
-    [[ -z "$pid" ]] && continue
-    local fields style glyph color
-    fields="$(persona_fields "$pid")"
-    IFS='|' read -r style glyph color <<< "$fields"
-    local marker=""
-    if [[ "$(tolower "$pid")" == "$(tolower "$default_persona")" ]]; then
-      marker=" ${GREEN}← default${RESET}"
-    fi
-    if has_realization "$pid" "$active_engine"; then
-      printf "  \033[${color}m${glyph}  %-16s\033[0m ${DIM}%s${RESET}%b\n" "$pid" "$style" "$marker" >&2
-    else
-      # unrealized in active engine: dim it and name a reason
-      local realizers; realizers="$(engines_realizing "$pid" | tr '\n' ' ')"
-      printf "  ${DIM}%s  %-16s  (no ${active_engine} realization — try: %s)${RESET}\n" "$glyph" "$pid" "$realizers" >&2
-    fi
-  done < <(yaml_query "$VOICES_YAML" "list(d['personas'].keys())")
-  echo "" >&2
-  echo -e "${DIM}Coverage grid: speak voices --all   ·   Set default: speak set persona <name>${RESET}" >&2
+  "$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" "${vc_args[@]}"
 }
 
-# `speak set engine|persona|model …` mirrors config. No-arg shows config.
+cmd_fav() {
+  local action="list"
+  local voice_arg=""
+  local target_engine="$ENGINE"
+
+  if [[ $# -gt 0 ]]; then
+    case "$1" in
+      list|ls) action="list"; shift ;;
+      add|like|star) action="add"; shift ;;
+      rm|remove|del|unlike|unstar) action="rm"; shift ;;
+      toggle) action="toggle"; shift ;;
+      -*) ;;
+      *)
+        # Shorthand: `speak fav af_river` toggles/likes directly
+        action="toggle"
+        voice_arg="$1"
+        shift
+        ;;
+    esac
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -e|--engine) target_engine="${2:-$ENGINE}"; shift 2 ;;
+      *)
+        if [[ -z "$voice_arg" ]]; then
+          voice_arg="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  header
+  echo "" >&2
+  local -a args=("fav" "$action" "--engine" "$target_engine")
+  [[ -n "$voice_arg" ]] && args+=("--voice" "$voice_arg")
+  "$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" "${args[@]}"
+}
+
+cmd_custom() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list|ls) action="list" ;;
+    save|add|set) action="save" ;;
+    rm|remove|del) action="rm" ;;
+    *)
+      err "Unknown 'speak custom' action: $action (use list, save, or rm)"
+      exit 1
+      ;;
+  esac
+
+  local name=""
+  local target_engine="$ENGINE"
+  local base=""
+  local speed="1.0"
+  local prefix=""
+  local ref_wav=""
+  local ref_text=""
+  local label=""
+  local desc=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -e|--engine) target_engine="${2:-$ENGINE}"; shift 2 ;;
+      --base|-b) base="${2:-}"; shift 2 ;;
+      --speed) speed="${2:-1.0}"; shift 2 ;;
+      --prefix|--style-prompt) prefix="${2:-}"; shift 2 ;;
+      --ref-wav|--ref) ref_wav="${2:-}"; shift 2 ;;
+      --ref-text) ref_text="${2:-}"; shift 2 ;;
+      --label) label="${2:-}"; shift 2 ;;
+      --description|--desc) desc="${2:-}"; shift 2 ;;
+      --name) name="${2:-}"; shift 2 ;;
+      -*)
+        err "Unknown option for 'speak custom': $1"
+        exit 1
+        ;;
+      *)
+        if [[ -z "$name" ]]; then
+          name="$1"
+        elif [[ -z "$base" ]]; then
+          base="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  header
+  echo "" >&2
+  local -a args=("custom" "$action" "--engine" "$target_engine")
+  [[ -n "$name" ]] && args+=("--name" "$name")
+  [[ -n "$base" ]] && args+=("--base" "$base")
+  [[ -n "$speed" ]] && args+=("--speed" "$speed")
+  [[ -n "$prefix" ]] && args+=("--prefix" "$prefix")
+  [[ -n "$ref_wav" ]] && args+=("--ref-wav" "$ref_wav")
+  [[ -n "$ref_text" ]] && args+=("--ref-text" "$ref_text")
+  [[ -n "$label" ]] && args+=("--label" "$label")
+  [[ -n "$desc" ]] && args+=("--description" "$desc")
+  "$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" "${args[@]}"
+}
+
 cmd_set() {
   if [[ $# -lt 1 ]]; then
-    # show current config with a persona badge
     header
     echo "" >&2
     echo -e "${BOLD}Current config${RESET} ${DIM}(${CONFIG_FILE})${RESET}" >&2
     echo -e "${DIM}──────────────────────────────────${RESET}" >&2
-    echo -e "  engine          ${DIM}${ENGINE}${RESET}" >&2
-    local persona; persona="$DATA_DEFAULT_PERSONA"; [[ -n "$CFG_PERSONA" ]] && persona="$CFG_PERSONA"
-    echo -ne "  persona         " >&2
-    local rname rlang rbadge
-    if has_realization "$persona" "$ENGINE"; then
-      { IFS= read -r rname; IFS= read -r rlang; IFS= read -r rbadge; } < <(resolve_realization "$persona" "$ENGINE")
-      print_persona_badge "$persona" "$rbadge" >&2
+    echo -e "  engine             ${DIM}${ENGINE}${RESET}" >&2
+    echo -ne "  voice              " >&2
+    local v_id v_real v_lang v_badge v_glyph v_color v_fb
+    if {
+      IFS= read -r v_id
+      IFS= read -r v_real
+      IFS= read -r v_lang
+      IFS= read -r v_badge
+      IFS= read -r v_glyph
+      IFS= read -r v_color
+      IFS= read -r v_fb
+    } < <("$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" resolve --engine "$ENGINE"); then
+      print_voice_badge "$v_id" "$v_badge" "$v_glyph" "$v_color" >&2
     else
-      print_persona_badge "$persona" "" >&2
-      echo -ne "  ${DIM}(no ${ENGINE} realization)${RESET}" >&2
+      echo -ne "${DIM}<default>${RESET}" >&2
     fi
     echo "" >&2
     local mdl; mdl="$(resolve_model "$ENGINE" "")"
     echo -e "  model              ${DIM}${mdl:-<engine default>}${RESET}" >&2
-    echo -e "  kokoro_url         ${DIM}${CFG_KOKORO_URL:-<local on-device>}${RESET}" >&2
+    echo -e "  tts_url            ${DIM}${CFG_TTS_URL:-<local on-device>}${RESET}" >&2
     echo -e "  optimizer_provider ${DIM}${OPTIMIZER_PROVIDER}${RESET}" >&2
     echo -e "  optimizer_model    ${DIM}${OPTIMIZER_MODEL}${RESET}" >&2
     local dp="${CFG_DAEMON_PROMPT:-true}"
@@ -816,7 +581,7 @@ cmd_set() {
     echo -e "  emphasis           ${DIM}${CFG_EMPHASIS:-bold}${RESET}" >&2
     echo -e "  view               ${DIM}${CFG_VIEW:-scroll}${RESET}" >&2
     local oe
-    for oe in gemini gcloud kokoro bark; do
+    for oe in kokoro phonon s2-pro drama-3 gemini gcloud bark; do
       local ov; ov="$(model_override_for "$oe")"
       [[ -n "$ov" ]] && echo -e "  ${DIM}override ${oe} = ${ov}${RESET}" >&2
     done
@@ -828,23 +593,51 @@ cmd_set() {
   case "$key" in
     engine)
       if [[ -z "$value" ]] || ! engine_exists "$value"; then
-        err "Invalid engine: '${value:-}'. Must be one of: gemini, gcloud, kokoro, bark"
+        err "Invalid engine: '${value:-}'. Must be one of: kokoro, phonon, s2-pro, drama-3, gemini, gcloud, bark"
         exit 1
       fi
       save_config_value "engine" "$value"
-      echo -e "${GREEN}✓${RESET} engine set to ${BOLD}${value}${RESET}" >&2
+      local ev_id=""
+      ev_id="$("$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" resolve --engine "$value" | head -n 1 || true)"
+      echo -e "${GREEN}✓${RESET} engine set to ${BOLD}${value}${RESET}${ev_id:+ ${DIM}(voice: ${ev_id})${RESET}}" >&2
       ;;
-    persona|voice)  # accept legacy alias 'voice' but operate on personas
-      local pid
-      if ! pid="$(canonical_persona "$value")"; then
-        err "Unknown persona: ${value:-}"
-        echo -e "${DIM}Run 'speak voices' to see options${RESET}" >&2
+    voice|persona)
+      local target_eng="$ENGINE"
+      local raw_voice="$value"
+      if [[ $# -ge 3 ]] && engine_exists "$value"; then
+        target_eng="$value"
+        raw_voice="$3"
+      fi
+      if [[ -z "$raw_voice" ]]; then
+        err "Usage: speak set voice <voice>   |   speak set voice <engine> <voice>"
         exit 1
       fi
-      save_config_value "persona" "$pid"
-      echo -ne "${GREEN}✓${RESET} Default persona set to " >&2
-      print_persona_badge "$pid" "" >&2
+      local resolved_lines v_id v_real v_lang v_badge v_glyph v_color v_fb
+      if ! resolved_lines="$("$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" resolve --engine "$target_eng" --voice "$raw_voice" --explicit)"; then
+        exit 1
+      fi
+      {
+        IFS= read -r v_id
+        IFS= read -r v_real
+        IFS= read -r v_lang
+        IFS= read -r v_badge
+        IFS= read -r v_glyph
+        IFS= read -r v_color
+        IFS= read -r v_fb
+      } <<< "$resolved_lines"
+      save_config_value "voice.${target_eng}" "$v_id"
+      save_config_value "voice" "$v_id"
+      echo -ne "${GREEN}✓${RESET} Preferred voice for ${BOLD}${target_eng}${RESET} set to " >&2
+      print_voice_badge "$v_id" "$v_badge" "$v_glyph" "$v_color" >&2
       echo "" >&2
+      ;;
+    voice.*)
+      local target_eng="${key#voice.}"
+      if ! engine_exists "$target_eng"; then
+        err "Invalid engine in '${key}'."
+        exit 1
+      fi
+      cmd_set voice "$target_eng" "$value"
       ;;
     model)
       # speak set model <id>           → override active engine's model
@@ -949,31 +742,29 @@ cmd_set() {
           ;;
       esac
       ;;
-    kokoro_url|kokoro_host)
+    tts_url|kokoro_url|kokoro_host)
       if [[ -z "$value" ]]; then
-        err "Usage: speak set kokoro_url <http://host:port | lumen | local>"
+        err "Usage: speak set tts_url <http://host:2480 | local>"
         exit 1
       fi
       case "$(tolower "$value")" in
         local|off|none|false)
+          delete_config_value "tts_url"
           delete_config_value "kokoro_url"
-          echo -e "${GREEN}✓${RESET} kokoro_url cleared (${BOLD}local on-device${RESET} Kokoro enabled)" >&2
-          ;;
-        lumen)
-          save_config_value "kokoro_url" "http://192.168.1.3:2480"
-          echo -e "${GREEN}✓${RESET} kokoro_url set to ${BOLD}http://192.168.1.3:2480${RESET} (lumen RTX 3090 over 10GbE, with local fallback)" >&2
+          echo -e "${GREEN}✓${RESET} tts_url cleared (${BOLD}local on-device${RESET} models enabled)" >&2
           ;;
         *)
           local norm_url="$value"
           [[ "$norm_url" != http://* && "$norm_url" != https://* ]] && norm_url="http://${norm_url}"
+          save_config_value "tts_url" "$norm_url"
           save_config_value "kokoro_url" "$norm_url"
-          echo -e "${GREEN}✓${RESET} kokoro_url set to ${BOLD}${norm_url}${RESET} (with automatic local fallback)" >&2
+          echo -e "${GREEN}✓${RESET} tts_url set to ${BOLD}${norm_url}${RESET} (Unified TTS server)" >&2
           ;;
       esac
       ;;
     *)
       err "Unknown config key: $key"
-      echo -e "${DIM}Valid keys: engine, persona, model, kokoro_url, optimizer_provider, optimizer_model, daemon_prompt, wait_for_key, emphasis, view${RESET}" >&2
+      echo -e "${DIM}Valid keys: engine, voice, model, tts_url, kokoro_url, optimizer_provider, optimizer_model, daemon_prompt, wait_for_key, emphasis, view${RESET}" >&2
       exit 1
       ;;
   esac
@@ -1409,30 +1200,31 @@ cmd_daemon() {
       echo "" >&2
       echo -e "${BOLD}Daemons, Remote GPU & Web Server${RESET}  ${DIM}(off-computer GPU, resident models & Web UI)${RESET}" >&2
       echo -e "${DIM}───────────────────────────────────────────────────────${RESET}" >&2
-      if [[ -n "${CFG_KOKORO_URL:-}" ]]; then
-        local r_info
-        r_info=$("$PYTHON" - "${CFG_KOKORO_URL}" <<'PYEOF'
+      if [[ -n "${CFG_TTS_URL:-}" ]]; then
+        "$PYTHON" - "${CFG_TTS_URL}" <<'PYEOF' >&2
 import sys, json, urllib.request
 url = sys.argv[1].rstrip("/")
 try:
-    with urllib.request.urlopen(f"{url}/health", timeout=0.8) as r:
+    with urllib.request.urlopen(f"{url}/health", timeout=0.9) as r:
         d = json.loads(r.read().decode("utf-8", errors="replace"))
         h = d.get("host") or "remote"
         dev = d.get("device") or "ok"
-        print(f"ok|{h}|{dev}")
+        print(f"  \033[1mUnified TTS Server\033[0m  \033[32m● running\033[0m  \033[36m{url}\033[0m  \033[2m(host: {h}, device: {dev})\033[0m")
+        for eng in d.get("engines") or []:
+            eid = eng.get("id", "")
+            st = eng.get("status", "")
+            res = "resident" if eng.get("resident") else "on-demand"
+            if st == "ready":
+                print(f"    \033[32m· {eid:<10}\033[0m \033[2m{eng.get('label','')} ({res}, {eng.get('sample_rate',24000)} Hz)\033[0m")
+            elif st == "downloading":
+                pct = eng.get("download_pct")
+                ps = f" {pct}%" if pct is not None else ""
+                print(f"    \033[33m↓ {eid:<10}\033[0m \033[2m{eng.get('label','')} (downloading{ps})\033[0m")
+            else:
+                print(f"    \033[2m○ {eid:<10} {eng.get('label','')} ({st})\033[0m")
 except Exception:
-    print("down||")
+    print(f"  \033[1mUnified TTS Server\033[0m  \033[33m○ unreachable\033[0m  \033[2m{url} (Kokoro falls back to local)\033[0m")
 PYEOF
-        )
-        local r_st="${r_info%%|*}"
-        local r_rest="${r_info#*|}"
-        local r_host="${r_rest%%|*}"
-        local r_dev="${r_rest#*|}"
-        if [[ "$r_st" == "ok" ]]; then
-          echo -e "  ${BOLD}Kokoro Remote${RESET}  ${GREEN}● running${RESET}  ${CYAN}${CFG_KOKORO_URL}${RESET}  ${DIM}(host: ${r_host}, device: ${r_dev})${RESET}" >&2
-        else
-          echo -e "  ${BOLD}Kokoro Remote${RESET}  ${YELLOW}○ unreachable${RESET}  ${DIM}${CFG_KOKORO_URL} (will fall back to local)${RESET}" >&2
-        fi
       fi
       daemon_status_one "kokoro" "Kokoro Local"
       daemon_status_one "bark" "Suno Bark"
@@ -1987,20 +1779,22 @@ PYEOF
 cmd_help() {
   cat <<EOF
 
-$(echo -e "${BOLD}${CYAN}speak${RESET} ${DIM}v${VERSION}${RESET}")  persona-driven text-to-speech with narration intelligence
+$(echo -e "${BOLD}${CYAN}speak${RESET} ${DIM}v${VERSION}${RESET}")  multi-engine text-to-speech with native voices, favorites & custom blends
 
 $(echo -e "${BOLD}USAGE${RESET}")
-    speak [options] [text]         Narrate text (optimizes when supported, then speaks)
+    speak [options] [text]         Narrate text using the active engine and voice
+    speak voices [engine|--all]    List available native, favorite (★), and custom (✦) voices
+    speak fav [add|rm|list] VOICE  Mark or list favorite voices for quick selection
+    speak custom [save|rm|list]    Create or manage modified/blended/cloned custom voices
     speak web [start|stop|status]  Manage the persistent Web UI sidecar server (port 2420)
     speak queue [list|add|state]   Manage synthesis queue, playback state, and remembered position
-    speak voices [--all]           List personas for the active engine (--all = coverage grid)
     speak daemon [start|stop|stat] Keep local models & web server warm in memory
     speak set [key] [value]        View or change configuration
 
 $(echo -e "${BOLD}OPTIONS${RESET}")
-    -e, --engine ENGINE           Engine: gemini | gcloud | kokoro | bark (default: ${ENGINE})
+    -e, --engine ENGINE           Engine: kokoro | phonon | s2-pro | drama-3 | gemini | gcloud | bark (default: ${ENGINE})
+    -v, --voice VOICE             Native voice ID, short alias, blend (af_river:0.7,af_heart:0.3), or custom voice
     -m, --model NAME              Model key (e.g. fast) or literal id (engine-scoped)
-    -v, --voice PERSONA           Persona name (case-insensitive)
     -r, --raw                     Skip narration optimization, send text directly
     -c, --clipboard               Read text from clipboard
     -w, --wait                    Wait for a keystroke after synthesis before playing (default: on)
@@ -2017,62 +1811,29 @@ $(echo -e "${BOLD}OPTIONS${RESET}")
         --json                    Output JSON metadata + base64 audio to stdout
         --optimizer-provider PROV Optimizer provider: gemini | openrouter
         --optimizer-model MODEL   Optimizer model (e.g. openrouter/free)
-        --kokoro-url URL          Run Kokoro on a remote GPU server (e.g. http://192.168.1.3:2480)
-        --kokoro-local            Force local on-device Kokoro (ignore configured kokoro_url)
+        --tts-url URL             Unified remote TTS server URL (Kokoro, Phonon, S2 Pro, Drama 3)
+        --kokoro-url URL          Alias for --tts-url
+        --kokoro-local            Force local on-device Kokoro (ignore configured tts_url)
         --help                    Show this help
         --version                 Show version
 
 $(echo -e "${BOLD}EXAMPLES${RESET}")
     speak "Hello world"
-    speak -e gcloud "Stable cloud narration"
-    speak -e kokoro "Offline, no API key needed"
-    speak -e bark "Offline neural speech with audio tags"
-    speak -m fast "Faster Gemini TTS model"
-    speak -v Kore -c                Speak clipboard with the Kore persona
-    speak -r "Already tagged [whispers] text"
-    speak --optimizer-provider openrouter --optimizer-model openrouter/free "Test"
-    speak -o narrated.wav < chapter.txt
-    cat essay.md | speak -v Charon -o essay.wav
-    speak web start                 Start and keep the Web UI server running (port 2420)
-    speak web open                  Open the Web UI in your browser
-    speak daemon start all          Pre-load local models (Kokoro & Bark) + Web UI
-    speak daemon status             Check local model memory residency and Web UI status
-    speak set engine kokoro         Default to offline Kokoro TTS
-    speak set kokoro_url lumen      Run Kokoro on lumen's RTX 3090 over 10GbE (local fallback)
-    speak set kokoro_url local      Switch Kokoro back to local on-device CPU
-    speak set persona Puck          Change default persona
-    speak set wait_for_key true     Wait for keystroke before playing (or false to autoplay)
-    speak -P "Play right away"      Override wait_for_key and play immediately when synthesized
-    speak -w "Wait for key"         Override wait_for_key and wait for a keystroke before playing
-    speak set daemon_prompt false   Disable prompt to load daemon after standalone runs
-    speak voices                    Personas for the active engine
-    speak voices --all              Persona × engine coverage grid
-    speak -s "check this"           Play with waveform display
-    speak --show spec "text"        Play with spectrogram display
-    speak --stdout "hello" | mpv -  Pipe audio to another process
-    speak --json "hello" | jq .duration_seconds
+    speak -e phonon -v miles "Fast English narration via Phonon 31M"
+    speak -e s2-pro -v speaker_0 "Expressive 44.1 kHz speech with [sigh] natural prosody"
+    speak -e drama-3 -v speaker_2 "Multi-character 44.1 kHz storytelling"
+    speak -e kokoro -v af_river:0.7,af_heart:0.3 "Live two-voice style blend"
+    speak voices                    List native, ★ favorite, and ✦ custom voices on active engine
+    speak voices phonon             List all 43 English voices on Phonon 31M
+    speak voices --all              List every engine, readiness status, and voice catalog
+    speak fav add af_river          Star af_river as a favorite voice
+    speak custom save warm-river --engine kokoro --base af_river:0.7,af_heart:0.3 --speed 1.05
+    speak set engine phonon         Switch active engine (auto-selects preferred/default voice)
+    speak set voice miles           Save preferred voice for the active engine
 
-$(echo -e "${BOLD}WEB SERVER & DAEMONS${RESET}")  $(echo -e "${DIM}(persistent Web UI & resident Apple Silicon models)${RESET}")
-    speak web [start|stop|restart|status|open|logs] [--port 2420]
-    speak daemon start [all|kokoro|bark|web]   Pre-load models & Web UI in background
-    speak daemon stop  [all|kokoro|bark|web]   Unload models & stop Web UI
-    speak daemon status                        Check daemon & Web UI status
-
-$(echo -e "${BOLD}AUDIO TAGS${RESET}")  $(echo -e "${DIM}(applied by the optimizer for tag-capable engines, or manually with -r)${RESET}")
+$(echo -e "${BOLD}AUDIO TAGS${RESET}")  $(echo -e "${DIM}(supported inline by s2-pro, drama-3, gemini, and bark)${RESET}")
     [whispers]  [excited]  [serious]  [warmly]  [slowly]
     [laughs]    [sighs]    [pause]    [shouting] [sarcastic]
-
-$(echo -e "${BOLD}ENVIRONMENT${RESET}")
-    GEMINI_API_KEY                Required for gemini synthesis and Gemini optimizer.
-    OPENROUTER_API_KEY            Required when using OpenRouter optimizer.
-                                  Offline engines (kokoro, bark) need no API key when run with -r.
-
-$(echo -e "${BOLD}CONFIG${RESET}")  $(echo -e "${DIM}(~/.config/speak/config)${RESET}")
-    engine=gemini                 Active engine
-    persona=puck                  Default persona
-    model_overrides.gemini=…      Per-engine model override
-    optimizer_provider=gemini     Optimizer provider (gemini | openrouter)
-    optimizer_model=...           Optimizer model (e.g. gemini-2.5-flash or openrouter/free)
 
 EOF
 }
@@ -2317,7 +2078,7 @@ cmd_speak() {
       --json) json_out=true; play=false; quiet=true; shift ;;
       --optimizer-provider|--opt-provider) optimizer_provider_flag="$2"; shift 2 ;;
       --optimizer-model|--opt-model) optimizer_model_flag="$2"; shift 2 ;;
-      --kokoro-url) kokoro_url_flag="$2"; shift 2 ;;
+      --tts-url|--kokoro-url) kokoro_url_flag="$2"; shift 2 ;;
       --kokoro-local|--local) kokoro_local_flag=true; shift ;;
       -s|--show)
         case "${2:-}" in
@@ -2330,49 +2091,48 @@ cmd_speak() {
     esac
   done
 
-  # Resolve active engine: --engine flag > config > engine of the default persona.
+  # Resolve active engine: --engine flag > config > default.
   local engine="$ENGINE"
   if [[ -n "$engine_flag" ]]; then
     if ! engine_exists "$engine_flag"; then
-      err "Invalid engine: '${engine_flag}'. Must be one of: gemini, gcloud, kokoro, bark"
+      err "Invalid engine: '${engine_flag}'. Must be one of: kokoro, phonon, s2-pro, drama-3, gemini, gcloud, bark"
       exit 1
     fi
     engine="$engine_flag"
   fi
 
-  # Resolve persona: -v flag > config persona > data default_persona.
-  local persona="$DATA_DEFAULT_PERSONA"
-  [[ -n "$CFG_PERSONA" ]] && persona="$CFG_PERSONA"
+  local effective_tts_url="${CFG_TTS_URL:-}"
+  [[ -n "${SPEAK_KOKORO_URL:-}" ]] && effective_tts_url="$SPEAK_KOKORO_URL"
+  [[ -n "${SPEAK_TTS_URL:-}" ]] && effective_tts_url="$SPEAK_TTS_URL"
+  [[ -n "$kokoro_url_flag" ]] && effective_tts_url="$kokoro_url_flag"
+  if [[ "$kokoro_local_flag" == true ]]; then
+    effective_tts_url=""
+    export SPEAK_KOKORO_LOCAL="true"
+  elif [[ -n "$effective_tts_url" ]]; then
+    export SPEAK_TTS_URL="$effective_tts_url"
+    export SPEAK_KOKORO_URL="$effective_tts_url"
+  fi
+
+  # Resolve native, favorite, blend, or custom voice for `engine`.
+  # When `-v` is NOT explicitly passed, switching engines automatically selects
+  # that engine's saved preferred voice, favorite voice, or default voice!
+  local -a vc_resolve_args=("resolve" "--engine" "$engine")
   if [[ -n "$persona_flag" ]]; then
-    persona="$persona_flag"
+    vc_resolve_args+=("--voice" "$persona_flag" "--explicit")
   fi
-  local pid
-  if ! pid="$(canonical_persona "$persona")"; then
-    err "Unknown persona: $persona"
-    echo -e "${DIM}Run 'speak voices' to see options${RESET}" >&2
+  local resolved_lines persona realization language_code badge_name voice_glyph voice_color fallback_used
+  if ! resolved_lines="$("$PYTHON" "${SCRIPT_DIR}/voice_catalog.py" "${vc_resolve_args[@]}")"; then
     exit 1
   fi
-  persona="$pid"
-
-  # HARD ERROR on missing realization (policy:missing-realization).
-  # No --nearest, no fallback, no default realization. Name the engines that
-  # DO realize the persona. (behaviors: missing-realization decision #1)
-  if ! has_realization "$persona" "$engine"; then
-    local realizers; realizers="$(engines_realizing "$persona" | tr '\n' ' ')"
-    err "Persona '${persona}' has no realization in engine '${engine}'."
-    if [[ -n "${realizers// }" ]]; then
-      echo -e "${DIM}It IS realized by: ${realizers}${RESET}" >&2
-      echo -e "${DIM}Try:  speak -e <engine> -v ${persona} …${RESET}" >&2
-    else
-      echo -e "${DIM}No engine realizes this persona (data inconsistency).${RESET}" >&2
-    fi
-    exit 1
-  fi
-
-  # Resolve the concrete realization the adapter will render + its badge.
-  local realization language_code badge_name
-  { IFS= read -r realization; IFS= read -r language_code; IFS= read -r badge_name; } \
-    < <(resolve_realization "$persona" "$engine")
+  {
+    IFS= read -r persona
+    IFS= read -r realization
+    IFS= read -r language_code
+    IFS= read -r badge_name
+    IFS= read -r voice_glyph
+    IFS= read -r voice_color
+    IFS= read -r fallback_used
+  } <<< "$resolved_lines"
 
   # Resolve concrete model id (key→id; precedence handled in resolve_model).
   local model_id; model_id="$(resolve_model "$engine" "$model_flag")"
@@ -2491,22 +2251,12 @@ cmd_speak() {
   local tmpdir="$SPEAK_TMPDIR"
   local wav_file="${tmpdir}/out.wav"
 
-  local effective_kokoro_url="${CFG_KOKORO_URL:-}"
-  [[ -n "${SPEAK_KOKORO_URL:-}" ]] && effective_kokoro_url="$SPEAK_KOKORO_URL"
-  [[ -n "$kokoro_url_flag" ]] && effective_kokoro_url="$kokoro_url_flag"
-  if [[ "$kokoro_local_flag" == true ]]; then
-    effective_kokoro_url=""
-    export SPEAK_KOKORO_LOCAL="true"
-  elif [[ -n "$effective_kokoro_url" ]]; then
-    export SPEAK_KOKORO_URL="$effective_kokoro_url"
-  fi
-
   # ── Header + badge (badge names the realization ACTUALLY rendered) ──
   header
   echo -ne "  ${GRAY}voice${RESET}  " >&2
-  print_persona_badge "$persona" "$badge_name" >&2
-  if [[ "$engine" == "kokoro" && -n "$effective_kokoro_url" ]]; then
-    echo -ne "  ${BLUE}Kokoro${RESET} ${GREEN}(remote: ${effective_kokoro_url#http://})${RESET}" >&2
+  print_voice_badge "$persona" "$badge_name" "$voice_glyph" "$voice_color" >&2
+  if [[ ( "$engine" == "kokoro" || "$engine" == "phonon" || "$engine" == "s2-pro" || "$engine" == "drama-3" ) && -n "$effective_tts_url" ]]; then
+    echo -ne "  ${BLUE}$(engine_field "$engine" label)${RESET} ${GREEN}(remote: ${effective_tts_url#http://})${RESET}" >&2
   else
     echo -ne "  ${BLUE}$(engine_field "$engine" label)${RESET}" >&2
     if [[ "$engine" == "kokoro" || "$engine" == "bark" ]]; then
@@ -2570,7 +2320,7 @@ cmd_speak() {
 
   local frames=("▰▱▱▱▱▱▱▱" "▰▰▱▱▱▱▱▱" "▱▰▰▱▱▱▱▱" "▱▱▰▰▱▱▱▱" "▱▱▱▰▰▱▱▱" "▱▱▱▱▰▰▱▱" "▱▱▱▱▱▰▰▱" "▱▱▱▱▱▱▰▰" "▱▱▱▱▱▱▱▰" "▱▱▱▱▱▱▰▰" "▱▱▱▱▱▰▰▱" "▱▱▱▱▰▰▱▱" "▱▱▱▰▰▱▱▱" "▱▱▰▰▱▱▱▱" "▱▰▰▱▱▱▱▱" "▰▰▱▱▱▱▱▱")
 
-  if [[ "$engine" != "kokoro" && "$word_count" -gt "$CHUNK_MAX_WORDS" ]]; then
+  if [[ "$engine" != "kokoro" && "$engine" != "phonon" && "$engine" != "s2-pro" && "$engine" != "drama-3" && "$word_count" -gt "$CHUNK_MAX_WORDS" ]]; then
     # Chunked mode for cloud engines with per-request payload limits.
     local chunks_json
     chunks_json=$(chunk_text "$transcript")
@@ -2835,28 +2585,31 @@ print(json.dumps(meta, indent=2))
         fi
       fi
     fi
-  else
-    if [[ -z "$output" && "$queue_mode" == true ]]; then
-      mkdir -p "$QUEUE_DIR"
-      local ts_slug
-      ts_slug="$(date +%Y%m%d_%H%M%S)"
-      output="${QUEUE_DIR}/speak_${ts_slug}_${persona}.wav"
-    fi
-    cp "$wav_file" "$output"
-    if [[ -f "${wav_file}.timing.json" ]]; then
-      cp "${wav_file}.timing.json" "${output}.timing.json"
-    fi
-    queue_register_output "$output" "$persona" "$badge_name" "$engine" "$transcript" "$queue_mode"
-    if [[ "$queue_mode" == true ]]; then
-      echo -e "  ${GREEN}✓${RESET} ${DIM}queued → $(basename "$output")${RESET}" >&2
     else
-      echo -e "  ${GREEN}✓${RESET} ${DIM}saved → ${output}${RESET}" >&2
+      local safe_slug
+      safe_slug="$(printf '%s' "$persona" | tr -cd 'a-zA-Z0-9_-' | cut -c1-32)"
+      [[ -z "$safe_slug" ]] && safe_slug="voice"
+      if [[ -z "$output" && "$queue_mode" == true ]]; then
+        mkdir -p "$QUEUE_DIR"
+        local ts_slug
+        ts_slug="$(date +%Y%m%d_%H%M%S)"
+        output="${QUEUE_DIR}/speak_${ts_slug}_${safe_slug}.wav"
+      fi
+      cp "$wav_file" "$output"
+      if [[ -f "${wav_file}.timing.json" ]]; then
+        cp "${wav_file}.timing.json" "${output}.timing.json"
+      fi
+      queue_register_output "$output" "$persona" "$badge_name" "$engine" "$transcript" "$queue_mode"
+      if [[ "$queue_mode" == true ]]; then
+        echo -e "  ${GREEN}✓${RESET} ${DIM}queued → $(basename "$output")${RESET}" >&2
+      else
+        echo -e "  ${GREEN}✓${RESET} ${DIM}saved → ${output}${RESET}" >&2
+      fi
+      print_bottom_timeline_summary
     fi
-    print_bottom_timeline_summary
-  fi
 
   # After recording / playback: if local model ran standalone, prompt to load daemon if enabled
-  if [[ "$engine" == "kokoro" && -n "$effective_kokoro_url" && "$tts_tokens" != "local" ]]; then
+  if [[ "$engine" == "kokoro" && -n "$effective_tts_url" && "$tts_tokens" != "local" ]]; then
     : # Remote Kokoro handled synthesis; no local daemon needed
   elif [[ "$engine" == "kokoro" || "$engine" == "bark" ]] && ! is_daemon_running "$engine"; then
     local prompt_setting="${CFG_DAEMON_PROMPT:-true}"
@@ -2926,7 +2679,7 @@ dispatch_adapter() {
 # is surfaced verbatim. (behavior #9)
 aggregate_tokens() {
   local engine="$1"; shift
-  if [[ "$engine" == "kokoro" || "$engine" == "bark" ]]; then
+  if [[ "$engine" == "kokoro" || "$engine" == "phonon" || "$engine" == "s2-pro" || "$engine" == "drama-3" || "$engine" == "bark" ]]; then
     if [[ -n "${1:-}" && -f "${1}.tokens" ]]; then
       local tok_val
       tok_val=$(cat "${1}.tokens" 2>/dev/null | xargs || true)
@@ -2966,16 +2719,18 @@ migrate_config
 # Active engine: config > each engine self-declares default_persona, but the
 # engine itself defaults to gemini when config is silent (the historical
 # default_use_gcloud=false → gemini).
-ENGINE="${CFG_ENGINE:-gemini}"
+ENGINE="${CFG_ENGINE:-kokoro}"
 QUEUE_DIR="${SCRIPT_DIR}/outputs"
 QUEUE_FILE="${QUEUE_DIR}/queue.json"
 if ! engine_exists "$ENGINE"; then
-  err "Config engine '${ENGINE}' is invalid. Run: speak set engine gemini|gcloud|kokoro|bark"
+  err "Config engine '${ENGINE}' is invalid. Run: speak set engine kokoro|phonon|s2-pro|drama-3|gemini|gcloud|bark"
   exit 1
 fi
 
 case "${1:-}" in
-  voices)    shift; cmd_voices "${1:-}" ;;
+  voices)    shift; cmd_voices "$@" ;;
+  fav|favorites|like) shift; cmd_fav "$@" ;;
+  custom|modify) shift; cmd_custom "$@" ;;
   set)       shift; cmd_set "$@" ;;
   daemon)    shift; cmd_daemon "$@" ;;
   web)       shift; cmd_web "$@" ;;

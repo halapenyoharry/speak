@@ -56,6 +56,10 @@
         "title": "Speak: Save Project Voice to .project-bible.json…"
       },
       {
+        "command": "speak.toggleFavoriteVoice",
+        "title": "Speak: Toggle Favorite (★) on Active Voice"
+      },
+      {
         "command": "speak.testVoice",
         "title": "Speak: Test Active Voice"
       }
@@ -113,14 +117,20 @@
             "",
             "kokoro",
             "kokoro-local",
+            "phonon",
+            "s2-pro",
+            "drama-3",
             "gemini",
             "gcloud",
             "bark"
           ],
           "enumDescriptions": [
             "Follow active engine from ~/.config/speak/config.",
-            "Kokoro TTS (uses configured remote kokoro_url if set, with automatic local fallback).",
-            "Kokoro TTS forced on local CPU (--kokoro-local).",
+            "Kokoro v1.0 TTS (uses configured remote tts_url/kokoro_url if set, with automatic local fallback).",
+            "Kokoro v1.0 TTS forced on local CPU (--kokoro-local).",
+            "Gradium Phonon 31M English TTS (via unified TTS server).",
+            "Fish Audio S2 Pro 4B 44.1 kHz TTS (via unified TTS server).",
+            "Fish Audio Drama 3 35B MoE 44.1 kHz TTS (via unified TTS server).",
             "Gemini Cloud TTS.",
             "Google Cloud Chirp 3 HD.",
             "Suno Bark (local)."

@@ -3,7 +3,7 @@
 web_ui.py — Non-Invasive Web Front-End Sidecar for `speak`.
 
 Core Rule: Zero Changes to Existing CLI.
-Wraps `/Users/harold/Projects/speak/speak` via:
+Wraps `./speak` via:
   1. GET  /api/schema  — Introspects `./speak --help` + read-only YAML registries (`voices.yaml`, `engines.yaml`, `~/.config/speak/config`).
   2. POST /api/run     — Executes `./speak` via `asyncio.create_subprocess_exec` (never `shell=True`) and streams live stdout/stderr over SSE (`text/event-stream`).
   3. GET  /api/outputs — Lists generated `.wav` artifacts with duration, sample rate, and companion metadata for in-browser playback and captioning.
@@ -28,6 +28,17 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from voice_catalog import (  # noqa: E402
+    build_engine_voices,
+    build_full_schema_catalog,
+    delete_custom_voice,
+    save_custom_voice,
+    set_favorite_voice,
+)
+
 SPEAK_BIN = BASE_DIR / "speak"
 VOICES_YAML = BASE_DIR / "voices.yaml"
 ENGINES_YAML = BASE_DIR / "engines.yaml"
@@ -62,7 +73,7 @@ def strip_ansi(text: str) -> str:
 def read_user_config() -> Dict[str, str]:
     cfg: Dict[str, str] = {
         "engine": "kokoro",
-        "persona": "puck",
+        "voice": "af_river",
         "emphasis": "bold",
         "daemon_prompt": "true",
     }
@@ -76,6 +87,8 @@ def read_user_config() -> Dict[str, str]:
                 cfg[k.strip()] = v.strip()
         except Exception:
             pass
+    if "voice" not in cfg and "persona" in cfg:
+        cfg["voice"] = cfg["persona"]
     return cfg
 
 
@@ -171,55 +184,138 @@ async def parse_cli_help() -> Dict[str, Any]:
 
 
 @app.get("/api/schema")
-async def get_schema() -> JSONResponse:
-    """Introspect CLI `--help` and read-only YAML registries."""
+async def get_schema(refresh: bool = False) -> JSONResponse:
+    """Introspect CLI `--help`, native/remote engine voice catalogs, and user favorites/custom voices."""
     help_data = await parse_cli_help()
-    voices_data = load_yaml_readonly(VOICES_YAML)
-    engines_data = load_yaml_readonly(ENGINES_YAML)
     user_cfg = read_user_config()
+    catalog = await asyncio.to_thread(build_full_schema_catalog, refresh_remote=refresh)
 
-    personas_list = []
-    for pid, pinfo in (voices_data.get("personas") or {}).items():
-        ansi_code = int(pinfo.get("color", 36))
-        realizations = list((pinfo.get("realizations") or {}).keys())
-        personas_list.append(
-            {
-                "id": pid,
-                "name": pid.capitalize(),
-                "intent": pinfo.get("intent", ""),
-                "style": pinfo.get("style", ""),
-                "glyph": pinfo.get("glyph", "◇"),
-                "ansi_color": ansi_code,
-                "hex_color": ANSI_COLOR_MAP.get(ansi_code, "#00f5d4"),
-                "realizations": realizations,
-                "realization_details": pinfo.get("realizations", {}),
-            }
-        )
+    # Also build a flat `personas`-compatible list from native/custom voices so `/classic` stays working
+    personas_compat: List[Dict[str, Any]] = []
+    for eid, vlist in (catalog.get("voices_by_engine") or {}).items():
+        for v in vlist:
+            personas_compat.append(
+                {
+                    "id": v["id"],
+                    "name": v["name"],
+                    "intent": v.get("description", ""),
+                    "style": v.get("style", ""),
+                    "glyph": v.get("glyph", "●"),
+                    "ansi_color": v.get("ansi_color", 36),
+                    "hex_color": v.get("hex_color", "#00f5d4"),
+                    "realizations": [eid],
+                    "realization_details": {
+                        eid: {
+                            "voice": v["id"],
+                            "language_code": v.get("language_code", "en-us"),
+                        }
+                    },
+                    "is_favorite": bool(v.get("is_favorite")),
+                    "is_custom": bool(v.get("is_custom")),
+                }
+            )
 
     engines_list = []
-    for eid, einfo in (engines_data.get("engines") or {}).items():
-        engines_list.append(
-            {
-                "id": eid,
-                "label": einfo.get("label", eid),
-                "deployment": einfo.get("deployment", ""),
-                "capabilities": einfo.get("capabilities", []),
-                "models": list((einfo.get("models") or {}).keys()),
-                "default_persona": einfo.get("default_persona", "puck"),
-            }
-        )
+    for eng in catalog.get("engines") or []:
+        e_copy = dict(eng)
+        e_copy["default_persona"] = eng.get("default_voice", "af_river")
+        engines_list.append(e_copy)
 
     return JSONResponse(
         {
             "cli_path": str(SPEAK_BIN),
             "user_config": user_cfg,
+            "tts_url": catalog.get("tts_url", ""),
+            "remote_host": catalog.get("remote_host", ""),
             "help": help_data,
             "engines": engines_list,
-            "personas": personas_list,
+            "voices_by_engine": catalog.get("voices_by_engine", {}),
+            "favorites": catalog.get("favorites", {}),
+            "custom_voices": catalog.get("custom_voices", {}),
+            "personas": personas_compat,
             "highlights": ["word", "line"],
             "emphasis_styles": ["bold", "underline", "both", "inverse"],
         }
     )
+
+
+@app.post("/api/voices/favorite")
+async def api_toggle_favorite(request: Request) -> JSONResponse:
+    body = await request.json()
+    engine = str(body.get("engine") or "").strip().lower()
+    voice_id = str(body.get("voice") or "").strip()
+    fav_param = body.get("favorite", None)
+    if not engine or not voice_id:
+        raise HTTPException(status_code=400, detail="Both `engine` and `voice` are required")
+    fav_bool = None if fav_param is None else bool(fav_param)
+    now_fav, fav_list = await asyncio.to_thread(set_favorite_voice, engine, voice_id, fav_bool)
+    updated_voices = await asyncio.to_thread(build_engine_voices, engine)
+    return JSONResponse(
+        {
+            "engine": engine,
+            "voice": voice_id,
+            "favorite": now_fav,
+            "favorites": fav_list,
+            "voices": updated_voices,
+        }
+    )
+
+
+@app.post("/api/voices/custom")
+async def api_save_custom_voice(request: Request) -> JSONResponse:
+    body = await request.json()
+    name = str(body.get("name") or "").strip()
+    engine = str(body.get("engine") or "kokoro").strip().lower()
+    base = str(body.get("base") or "").strip()
+    speed = float(body.get("speed") or 1.0)
+    prefix = str(body.get("prefix") or "").strip()
+    ref_wav = str(body.get("ref_wav") or "").strip()
+    ref_queue_id = str(body.get("ref_queue_id") or "").strip()
+    ref_text = str(body.get("ref_text") or "").strip()
+    label = str(body.get("label") or name).strip()
+    description = str(body.get("description") or "").strip()
+
+    if ref_queue_id and not ref_wav:
+        safe_q = Path(ref_queue_id).name
+        if not safe_q.endswith(".wav"):
+            safe_q += ".wav"
+        q_wav = OUTPUTS_DIR / safe_q
+        if not q_wav.is_file():
+            raise HTTPException(status_code=400, detail=f"Queue audio file not found: {safe_q}")
+        ref_wav = str(q_wav)
+        if not ref_text:
+            sc_p = q_wav.with_suffix(".json")
+            if sc_p.is_file():
+                try:
+                    ref_text = str(json.loads(sc_p.read_text(encoding="utf-8")).get("transcript") or "")[:240]
+                except Exception:
+                    pass
+
+    try:
+        entry = await asyncio.to_thread(
+            save_custom_voice,
+            name=name,
+            engine=engine,
+            base=base,
+            speed=speed,
+            prefix=prefix,
+            ref_wav=ref_wav,
+            ref_text=ref_text,
+            label=label,
+            description=description,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return JSONResponse({"custom_voice": entry})
+
+
+@app.delete("/api/voices/custom/{name}")
+async def api_delete_custom_voice(name: str) -> JSONResponse:
+    removed = await asyncio.to_thread(delete_custom_voice, name)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Custom voice '{name}' not found")
+    return JSONResponse({"deleted": True, "name": name})
 
 
 def probe_wav_file(wav_path: Path) -> Dict[str, Any]:

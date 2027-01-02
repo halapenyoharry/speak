@@ -7,6 +7,9 @@ const Module = require('node:module');
 
 const {
   parseVoicesYaml,
+  parseEnginesYaml,
+  loadSpeakCatalog,
+  toggleUserFavoriteVoice,
   readSpeakConfig,
   findProjectBible,
   writeProjectBibleVoice,
@@ -397,7 +400,7 @@ test('extension activates paired status bar controls, resolves .project-bible.js
     assert.equal(statusBarItems.length, 2);
     const [playItem, voiceItem] = statusBarItems;
     assert.equal(playItem.text, '$(play) Speak');
-    assert.equal(voiceItem.text, '≈ river');
+    assert.match(voiceItem.text, /^[●★] af_river$/);
     assert.equal(voiceItem.command, 'speak.openMenu');
 
     // Play selection and verify status bar switches to Stop and passes .project-bible.json voice
@@ -405,9 +408,9 @@ test('extension activates paired status bar controls, resolves .project-bible.js
     await new Promise((r) => setTimeout(r, 120));
 
     assert.equal(contexts['speak.isPlaying'], true);
-    assert.equal(playItem.text, '$(debug-stop) Stop (river)');
+    assert.equal(playItem.text, '$(debug-stop) Stop (af_river)');
     const passedArgs = fs.readFileSync(argsOut, 'utf8').trim().split('\n');
-    assert.deepEqual(passedArgs, ['-P', '-q', '-r', '-e', 'kokoro', '-v', 'river']);
+    assert.deepEqual(passedArgs, ['-P', '-q', '-r', '-e', 'kokoro', '-v', 'af_river']);
     const passedStdin = fs.readFileSync(stdinOut, 'utf8');
     assert.match(passedStdin, /Chapter One\./);
     assert.match(passedStdin, /Read carefully from notes\./);
@@ -420,13 +423,13 @@ test('extension activates paired status bar controls, resolves .project-bible.js
     // Test temporary window voice override via QuickPick, then clearing back to .project-bible.json
     quickPickQueue = [
       (items) => items.find((i) => i.value === 'session'),
-      (items) => items.find((i) => i.voiceId === 'heart')
+      (items) => items.find((i) => i.voiceId === 'af_heart')
     ];
     await registeredCommands.get('speak.chooseVoiceOverride')();
-    assert.equal(voiceItem.text, '♥ heart (override)');
+    assert.match(voiceItem.text, /^[●★] af_heart \(override\)$/);
 
     await registeredCommands.get('speak.clearVoiceOverride')();
-    assert.equal(voiceItem.text, '≈ river');
+    assert.match(voiceItem.text, /^[●★] af_river$/);
 
     ext.deactivate();
   } finally {
@@ -446,7 +449,7 @@ test('packVsix builds a valid .vsix archive with manifest and extension assets',
     { encoding: 'utf8' }
   );
   const names = JSON.parse(listingJson);
-  for (const expected of [
+    for (const expected of [
     '[Content_Types].xml',
     'extension.vsixmanifest',
     'extension/package.json',
@@ -458,5 +461,37 @@ test('packVsix builds a valid .vsix archive with manifest and extension assets',
     assert.ok(names.includes(expected), `missing ${expected} in VSIX`);
   }
 });
+
+test('parseEnginesYaml, favorites pinning, and cross-engine fallback work cleanly', (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const uvPath = path.join(tmpDir, 'user_voices.json');
+
+  const favRes = toggleUserFavoriteVoice('phonon', 'juniper', { userVoicesPath: uvPath });
+  assert.equal(favRes.favorite, true);
+  assert.deepEqual(favRes.favorites, ['juniper']);
+
+  const catPhonon = loadSpeakCatalog({
+    engineSetting: 'phonon',
+    userVoicesPath: uvPath
+  });
+  assert.equal(catPhonon.activeEngine, 'phonon');
+  assert.ok(catPhonon.voices.length >= 40);
+  assert.equal(catPhonon.voices[0].id, 'juniper');
+  assert.equal(catPhonon.voices[0].isFavorite, true);
+
+  // When .project-bible.json specifies Kokoro's af_river while engine is switched to phonon,
+  // effectivePlaybackVoice falls back seamlessly to phonon's favorite/default voice.
+  const eff = resolveEffectiveVoice({
+    voicePolicy: 'projectBible',
+    bibleVoice: 'af_river',
+    catalogDefault: catPhonon.defaultPersona,
+    activeEngine: 'phonon',
+    voices: catPhonon.voices
+  });
+  assert.equal(eff.supportedOnEngine, false);
+  assert.equal(eff.effectivePlaybackVoice, 'juniper');
+});
+
 
 

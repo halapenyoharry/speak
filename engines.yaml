@@ -1,30 +1,13 @@
-# engines.yaml — engine registry for the `speak` TTS CLI
+# engines.yaml — engine & native voice registry for `speak`
 #
-# This file is DATA, not code. The driver loads + validates it at startup via
-# python3 + PyYAML (fail loud, exit nonzero). PyYAML is a precondition: if the
-# import fails the driver MUST error with `pip3 install pyyaml` and never
-# silently degrade.
+# Each engine reports its own real native voices (augmented at runtime by live
+# model introspection from a configured unified `speak` TTS server on :2480 and
+# by user favorites/custom voices in ~/.config/speak/user_voices.json).
 #
-# There are EXACTLY FOUR engines, keyed by their config-value: gemini, gcloud,
-# kokoro, bark. Cloudflare / .wrangler/ is a deployment target, NOT a TTS engine — it
-# is deliberately absent.
-#
-# `capabilities` is the SINGLE source of truth for optimizer gating. The
-# optimizer (top-level section below) EMITS the audio-tags vocabulary; an engine
-# CONSUMES it only if it lists `audio-tags` in its capabilities. The optimizer
-# fires IFF the active engine lists audio-tags AND its own Gemini auth is
-# satisfiable. Under gcloud and kokoro the optimizer is SKIPPED entirely — this
-# is what makes kokoro offline by default. Do NOT re-add a global optimizer
-# "for the cloud path"; the empty capabilities list is the gate.
-#
-# Missing realization is a HARD ERROR (see voices.yaml + policy:missing-realization).
-# There is no fallback engine, no nearest-voice, no default realization here.
+# Switching engines never blocks on cross-platform persona parity: every engine
+# declares its own `default_voice`, and per-engine voice preferences are stored
+# under `voice.<engine>` in ~/.config/speak/config.
 
-# ── Top-level optimizer (narration director) ─────────────────────────
-# NOT a TTS model: a text-mode LLM call (Gemini or OpenRouter) that rewrites
-# input into an audio-tag-annotated transcript. It authenticates INDEPENDENT
-# of the active synthesis engine (GEMINI_API_KEY or OPENROUTER_API_KEY).
-# It only RUNS for engines that consume audio-tags (currently gemini).
 optimizer:
   default_provider: gemini
   model: gemini-2.5-flash
@@ -40,65 +23,340 @@ optimizer:
       auth: openrouter-api-key
       endpoint: https://openrouter.ai/api/v1/chat/completions
 
-# ── Engines (keyed by config-value) ──────────────────────────────────
 engines:
 
-  # ── Gemini Native TTS (cloud, token-billed) ──────────────────────
+  # ── Kokoro v1.0 (local ONNX or remote GPU via tts_url / kokoro_url) ─
+  kokoro:
+    label: Kokoro v1.0 (82M ONNX)
+    deployment: offline-local
+    auth: none
+    capabilities: []
+    ui_features:
+      - blend
+      - speed
+    default_model: onnx
+    models:
+      onnx: kokoro-v1.0.onnx
+      voices_bin: voices-v1.0.bin
+    model:
+      onnx: kokoro-v1.0.onnx
+      voices_bin: voices-v1.0.bin
+      dir: ~/.config/speak/models
+      download_base: https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/
+    endpoint: null
+    output_format: wav
+    needs_transcode: false
+    voice_prefix: null
+    default_language_code: en-us
+    billing_unit: none
+    max_in_flight: 1
+    default_voice: af_river
+    default_persona: puck
+    native_voices:
+      # American Female
+      af_alloy:      { language_code: en-us, style: American Female, description: "Modern, energetic American female narration." }
+      af_aoede:      { language_code: en-us, style: American Female, description: "Breezy, relaxed American female narration." }
+      af_bella:      { language_code: en-us, style: American Female, description: "Warm, expressive American female narration." }
+      af_heart:      { language_code: en-us, style: American Female, description: "Warm, gentle American female narration." }
+      af_jessica:    { language_code: en-us, style: American Female, description: "Engaging, dynamic American female narration." }
+      af_kore:       { language_code: en-us, style: American Female, description: "Firm, confident American female narration." }
+      af_nicole:     { language_code: en-us, style: American Female, description: "Crisp, clear American female narration." }
+      af_nova:       { language_code: en-us, style: American Female, description: "Bright, vibrant American female narration." }
+      af_river:      { language_code: en-us, style: American Female, description: "Smooth, relaxed American female narration." }
+      af_sarah:      { language_code: en-us, style: American Female, description: "Soft, calm American female narration." }
+      af_sky:        { language_code: en-us, style: American Female, description: "Breezy, light American female narration." }
+      # American Male
+      am_adam:       { language_code: en-us, style: American Male, description: "Crisp, bright American male narration." }
+      am_echo:       { language_code: en-us, style: American Male, description: "Resonant, clear American male narration." }
+      am_eric:       { language_code: en-us, style: American Male, description: "Conversational, friendly American male narration." }
+      am_fenrir:     { language_code: en-us, style: American Male, description: "High-energy, emphatic American male narration." }
+      am_liam:       { language_code: en-us, style: American Male, description: "Youthful, approachable American male narration." }
+      am_michael:    { language_code: en-us, style: American Male, description: "Measured, informative American male narration." }
+      am_onyx:       { language_code: en-us, style: American Male, description: "Deep, authoritative American male narration." }
+      am_puck:       { language_code: en-us, style: American Male, description: "Upbeat, playful American male narration." }
+      am_santa:      { language_code: en-us, style: American Male, description: "Cheerful character male narration." }
+      # British Female
+      bf_alice:      { language_code: en-gb, style: British Female, description: "Articulate, poised British female narration." }
+      bf_emma:       { language_code: en-gb, style: British Female, description: "Crisp, refined British female narration." }
+      bf_isabella:   { language_code: en-gb, style: British Female, description: "Melodic, expressive British female narration." }
+      bf_lily:       { language_code: en-gb, style: British Female, description: "Delicate, light British female narration." }
+      # British Male
+      bm_daniel:     { language_code: en-gb, style: British Male, description: "Dignified, polished British male narration." }
+      bm_fable:      { language_code: en-gb, style: British Male, description: "Expressive storyteller British male narration." }
+      bm_george:     { language_code: en-gb, style: British Male, description: "Classic, measured British male narration." }
+      bm_lewis:      { language_code: en-gb, style: British Male, description: "Grounded, warm British male narration." }
+      # International
+      ef_dora:       { language_code: es, style: Spanish Female, description: "Spanish female voice (Dora)." }
+      em_alex:       { language_code: es, style: Spanish Male, description: "Spanish male voice (Alex)." }
+      em_santa:      { language_code: es, style: Spanish Male, description: "Spanish character voice (Santa)." }
+      ff_siwis:      { language_code: fr-fr, style: French Female, description: "French female voice (Siwis)." }
+      hf_alpha:      { language_code: hi, style: Hindi Female, description: "Hindi female voice (Alpha)." }
+      hf_beta:       { language_code: hi, style: Hindi Female, description: "Hindi female voice (Beta)." }
+      hm_omega:      { language_code: hi, style: Hindi Male, description: "Hindi male voice (Omega)." }
+      hm_psi:        { language_code: hi, style: Hindi Male, description: "Hindi male voice (Psi)." }
+      if_sara:       { language_code: it, style: Italian Female, description: "Italian female voice (Sara)." }
+      im_nicola:     { language_code: it, style: Italian Male, description: "Italian male voice (Nicola)." }
+      jf_alpha:      { language_code: ja, style: Japanese Female, description: "Japanese female voice (Alpha)." }
+      jf_gongitsune: { language_code: ja, style: Japanese Female, description: "Japanese storytelling voice (Gongitsune)." }
+      jf_nezumi:     { language_code: ja, style: Japanese Female, description: "Japanese female voice (Nezumi)." }
+      jf_tebukuro:   { language_code: ja, style: Japanese Female, description: "Japanese storytelling voice (Tebukuro)." }
+      jm_kumo:       { language_code: ja, style: Japanese Male, description: "Japanese male voice (Kumo)." }
+      pf_dora:       { language_code: pt-br, style: Portuguese Female, description: "Brazilian Portuguese female voice (Dora)." }
+      pm_alex:       { language_code: pt-br, style: Portuguese Male, description: "Brazilian Portuguese male voice (Alex)." }
+      pm_santa:      { language_code: pt-br, style: Portuguese Male, description: "Brazilian Portuguese character voice (Santa)." }
+      zf_xiaobei:    { language_code: cmn, style: Mandarin Female, description: "Mandarin female voice (Xiaobei)." }
+      zf_xiaoni:     { language_code: cmn, style: Mandarin Female, description: "Mandarin female voice (Xiaoni)." }
+      zf_xiaoxiao:   { language_code: cmn, style: Mandarin Female, description: "Mandarin female voice (Xiaoxiao)." }
+      zf_xiaoyi:     { language_code: cmn, style: Mandarin Female, description: "Mandarin female voice (Xiaoyi)." }
+      zm_yunjian:    { language_code: cmn, style: Mandarin Male, description: "Mandarin male voice (Yunjian)." }
+      zm_yunxi:      { language_code: cmn, style: Mandarin Male, description: "Mandarin male voice (Yunxi)." }
+      zm_yunxia:     { language_code: cmn, style: Mandarin Male, description: "Mandarin male voice (Yunxia)." }
+      zm_yunyang:    { language_code: cmn, style: Mandarin Male, description: "Mandarin male voice (Yunyang)." }
+    preconditions:
+      - kind: binary
+        name: python3
+        hint: 'python3 is required to run the kokoro adapter'
+
+  # ── Gradium Phonon 31M (English, llama.cpp via unified TTS server) ─
+  phonon:
+    label: Phonon 31M (English)
+    deployment: remote-server
+    auth: none
+    capabilities: []
+    ui_features:
+      - speed
+    default_model: q8_0
+    models:
+      q8_0: phonon-31m-en-Q8_0.gguf
+    endpoint: null
+    output_format: wav
+    needs_transcode: false
+    voice_prefix: null
+    default_language_code: en-us
+    billing_unit: none
+    max_in_flight: 1
+    default_voice: miles
+    default_persona: puck
+    native_voices:
+      default:                    { name: "Default", language_code: en-us, style: American, description: "Gradium Phonon 31M built-in default English voice." }
+      miles:                      { name: "Miles", language_code: en-us, style: American Male, description: "Resonant and decisive, with genuine dynamic range." }
+      juniper:                    { name: "Juniper", language_code: en-us, style: American Female, description: "Cheerful presence with warm resonance and decisive cadence." }
+      everly:                     { name: "Everly", language_code: en-us, style: American Female, description: "Rounded, soft-edged tone with relaxed delivery." }
+      harper:                     { name: "Harper", language_code: en-us, style: American Female, description: "Modern, confident, friendly American accent." }
+      hadley:                     { name: "Hadley", language_code: en-us, style: American Female, description: "Settled, even-toned, kind delivery with crisp consonants." }
+      delia:                      { name: "Delia", language_code: en-us, style: American Female, description: "Low, grounded, sincere, and quick to the point." }
+      zoey:                       { name: "Zoey", language_code: en-us, style: American Female, description: "Playful, upbeat American conversational voice." }
+      marlowe:                    { name: "Marlowe", language_code: en-us, style: American Female, description: "Bubbly, warm young American voice." }
+      brooklyn:                   { name: "Brooklyn", language_code: en-us, style: American Female, description: "Warm, effusive young American voice." }
+      easton:                     { name: "Easton", language_code: en-us, style: American Male, description: "Punchy, close-in American male voice with crisp attack." }
+      micah:                      { name: "Micah", language_code: en-us, style: American Male, description: "Buoyant, high-energy American male voice." }
+      trevor:                     { name: "Trevor", language_code: en-us, style: American Male, description: "Buoyant energy over a resonant mid-low core." }
+      russell:                    { name: "Russell", language_code: en-us, style: American Male, description: "High-energy, encouraging American adult voice." }
+      preston:                    { name: "Preston", language_code: en-us, style: American Male, description: "Trim, focused delivery with steady low-set core." }
+      sterling:                   { name: "Sterling", language_code: en-us, style: American Male, description: "Warm, energetic American voice with theatrical flair." }
+      maeve:                      { name: "Maeve", language_code: en-gb, style: British Female, description: "Sparky, attentive British adult voice." }
+      freya:                      { name: "Freya", language_code: en-gb, style: British Female, description: "Young, confident, upbeat British voice." }
+      pippa:                      { name: "Pippa", language_code: en-gb, style: British Female, description: "Confident, upbeat British adult voice." }
+      elodie_rose:                { name: "Elodie-Rose", language_code: en-gb, style: British Female, description: "Crisp, enthusiastic young British voice." }
+      imogen:                     { name: "Imogen", language_code: en-gb, style: British Female, description: "Friendly, welcoming British adult voice." }
+      lottie:                     { name: "Lottie", language_code: en-gb, style: British Female, description: "High forward energy British voice with dynamic range." }
+      bryony:                     { name: "Bryony", language_code: en-gb, style: British Female, description: "Full, rich mid-range British tones spoken close to the mic." }
+      tilly:                      { name: "Tilly", language_code: en-gb, style: British Female, description: "Bright, welcoming British adult voice." }
+      alfie:                      { name: "Alfie", language_code: en-gb, style: British Male, description: "Punchy, forward British male voice." }
+      hugh:                       { name: "Hugh", language_code: en-gb, style: British Male, description: "Soft, close, airy British male delivery." }
+      edwin:                      { name: "Edwin", language_code: en-gb, style: British Male, description: "Efficient, firm, articulate British male voice." }
+      spencer:                    { name: "Spencer", language_code: en-gb, style: British Male, description: "Light, patient British male delivery." }
+      toby:                       { name: "Toby", language_code: en-gb, style: British Male, description: "Attentive, brisk British adult male voice." }
+      teddy:                      { name: "Teddy", language_code: en-gb, style: British Male, description: "Quick, dynamic British young adult voice." }
+      reuben:                     { name: "Reuben", language_code: en-gb, style: British Male, description: "Confident, upbeat British male voice." }
+      captain_silas_blackwater:   { name: "Captain Silas Blackwater", language_code: en-gb, style: Character, description: "Deep, gravelly West Country pirate captain." }
+      morwenna_of_the_deep:       { name: "Morwenna of the Deep", language_code: en-us, style: Character, description: "Low, husky late-night alto character voice." }
+      old_mortlake:               { name: "Old Mortlake", language_code: en-gb, style: Character, description: "Low, raspy, unhurried Victorian storyteller." }
+      azgorath:                   { name: "Azgorath", language_code: en-us, style: Character, description: "Cavernous, slow, resonant deep bass character." }
+      fennick_the_young_elf:      { name: "Fennick the Young Elf", language_code: en-us, style: Character, description: "Warm, earnest young fantasy character voice." }
+      the_thing_under_the_stairs: { name: "The Thing Under the Stairs", language_code: en-us, style: Character, description: "Quiet, gravelly horror character voice." }
+      vyrmathrax_the_ancient:     { name: "Vyrmathrax the Ancient", language_code: en-us, style: Character, description: "Deep, unhurried ancient dragon voice." }
+      grub_the_ogre:              { name: "Grub the Ogre", language_code: en-us, style: Character, description: "Gruff, good-natured low rumbling character." }
+      master_aldric:              { name: "Aldric the Wizard", language_code: en-gb, style: Character, description: "Aged British wizard, rich and resonant with deliberate pauses." }
+      the_snow_queen:             { name: "The Snow Queen", language_code: en-gb, style: Character, description: "Cool, poised, crystalline mezzo character voice." }
+      sir_bramwell:               { name: "Sir Bramwell", language_code: en-gb, style: Character, description: "Booming, theatrical British knight." }
+      fairy_godmother:            { name: "Fairy Godmother", language_code: en-gb, style: Character, description: "Warm, velvety, soothing older alto storyteller." }
+    preconditions:
+      - kind: binary
+        name: python3
+        hint: 'python3 is required to call the remote TTS server'
+
+  # ── Fish Audio S2 Pro (4B 44.1 kHz, prosody tags + zero-shot clone) ─
+  s2-pro:
+    label: Fish Audio S2 Pro (4B 44.1 kHz)
+    deployment: remote-server
+    auth: none
+    capabilities: []
+    ui_features:
+      - inline-tags
+      - style-prefix
+      - voice-clone
+      - speed
+    default_model: q8_0
+    models:
+      q8_0: s2-pro-Q8_0.gguf
+    endpoint: null
+    output_format: wav
+    needs_transcode: false
+    voice_prefix: null
+    default_language_code: en-us
+    billing_unit: none
+    max_in_flight: 1
+    default_voice: speaker_0
+    default_persona: puck
+    native_voices:
+      speaker_0: { name: "Speaker 0", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 0 (supports [laughing], [whisper], [sigh], [pause])." }
+      speaker_1: { name: "Speaker 1", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 1 (supports inline prosody tags)." }
+      speaker_2: { name: "Speaker 2", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 2 (supports inline prosody tags)." }
+      speaker_3: { name: "Speaker 3", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 3 (supports inline prosody tags)." }
+      speaker_4: { name: "Speaker 4", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 4 (supports inline prosody tags)." }
+      speaker_5: { name: "Speaker 5", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 5 (supports inline prosody tags)." }
+      speaker_6: { name: "Speaker 6", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 6 (supports inline prosody tags)." }
+      speaker_7: { name: "Speaker 7", language_code: en-us, style: Expressive 44.1kHz, description: "Fish Audio S2 Pro voice 7 (supports inline prosody tags)." }
+    preconditions:
+      - kind: binary
+        name: python3
+        hint: 'python3 is required to call the remote TTS server'
+
+  # ── Fish Audio Drama 3 (35B-A3B MoE 44.1 kHz, multi-character) ─────
+  drama-3:
+    label: Fish Audio Drama 3 (35B MoE 44.1 kHz)
+    deployment: remote-server
+    auth: none
+    capabilities: []
+    ui_features:
+      - inline-tags
+      - multi-speaker
+      - style-prefix
+      - speed
+    default_model: q4_k_m
+    models:
+      q4_k_m: drama-3-Q4_K_M.gguf
+    endpoint: null
+    output_format: wav
+    needs_transcode: false
+    voice_prefix: null
+    default_language_code: en-us
+    billing_unit: none
+    max_in_flight: 1
+    default_voice: speaker_0
+    default_persona: puck
+    native_voices:
+      speaker_0:  { name: "Character 0",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:0|>." }
+      speaker_1:  { name: "Character 1",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:1|>." }
+      speaker_2:  { name: "Character 2",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:2|>." }
+      speaker_3:  { name: "Character 3",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:3|>." }
+      speaker_4:  { name: "Character 4",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:4|>." }
+      speaker_5:  { name: "Character 5",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:5|>." }
+      speaker_6:  { name: "Character 6",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:6|>." }
+      speaker_7:  { name: "Character 7",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:7|>." }
+      speaker_8:  { name: "Character 8",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:8|>." }
+      speaker_9:  { name: "Character 9",  language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:9|>." }
+      speaker_10: { name: "Character 10", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:10|>." }
+      speaker_11: { name: "Character 11", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:11|>." }
+      speaker_12: { name: "Character 12", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:12|>." }
+      speaker_13: { name: "Character 13", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:13|>." }
+      speaker_14: { name: "Character 14", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:14|>." }
+      speaker_15: { name: "Character 15", language_code: en-us, style: Drama 3 44.1kHz, description: "Fish Audio Drama 3 expressive speaker <|speaker:15|>." }
+    preconditions:
+      - kind: binary
+        name: python3
+        hint: 'python3 is required to call the remote TTS server'
+
+  # ── Gemini Native TTS (cloud, token-billed) ────────────────────────
   gemini:
     label: Gemini Native TTS
     deployment: cloud-api
     auth: gemini-api-key
-    # ONLY engine that consumes the optimizer's audio-tags vocabulary.
     capabilities:
+      - audio-tags
+    ui_features:
       - audio-tags
     default_model: default
     models:
       default: gemini-3.1-flash-tts-preview
       fast: gemini-2.5-flash-preview-tts
     endpoint: https://generativelanguage.googleapis.com/v1beta/models
-    # Gemini emits raw PCM s16le / 24000 Hz / mono. The adapter MUST transcode
-    # to WAV via ffmpeg (-f s16le -ar 24000 -ac 1). This format is load-bearing
-    # for gemini ONLY; it must not be applied to gcloud or kokoro.
     output_format: pcm-s16le-24k-mono
     needs_transcode: true
     voice_prefix: null
     default_language_code: en-US
     billing_unit: tokens
     max_in_flight: 3
+    default_voice: Puck
     default_persona: puck
+    native_voices:
+      Puck:          { language_code: en-US, style: Upbeat,        description: "Upbeat, playful narration with energy." }
+      Zephyr:        { language_code: en-US, style: Bright,        description: "Bright, clear delivery — crisp and forward." }
+      Charon:        { language_code: en-US, style: Informative,   description: "Informative, measured narrator." }
+      Kore:          { language_code: en-US, style: Firm,          description: "Firm, authoritative, and grounded." }
+      Fenrir:        { language_code: en-US, style: Excitable,     description: "Excitable, high-energy delivery." }
+      Leda:          { language_code: en-US, style: Youthful,      description: "Youthful, fresh, and approachable." }
+      Orus:          { language_code: en-US, style: Firm,          description: "Firm, steady, and dependable." }
+      Aoede:         { language_code: en-US, style: Breezy,        description: "Breezy, relaxed, and flowing." }
+      Callirrhoe:    { language_code: en-US, style: Easy-going,    description: "Easy-going, calm, and conversational." }
+      Autonoe:       { language_code: en-US, style: Bright,        description: "Bright, sunny, and energetic." }
+      Enceladus:     { language_code: en-US, style: Breathy,       description: "Breathy, soft, and intimate." }
+      Iapetus:       { language_code: en-US, style: Clear,         description: "Clear, clean articulation." }
+      Umbriel:       { language_code: en-US, style: Easy-going,    description: "Relaxed, unhurried cadence." }
+      Algieba:       { language_code: en-US, style: Smooth,        description: "Smooth, velvet narration." }
+      Despina:       { language_code: en-US, style: Smooth,        description: "Smooth, polished delivery." }
+      Erinome:       { language_code: en-US, style: Clear,         description: "Crisp, clear tone." }
+      Algenib:       { language_code: en-US, style: Gravelly,      description: "Textured, gravelly timbre." }
+      Rasalgethi:    { language_code: en-US, style: Informative,   description: "Clear explanatory narration." }
+      Laomedeia:     { language_code: en-US, style: Upbeat,        description: "Lively, upbeat cadence." }
+      Achernar:      { language_code: en-US, style: Soft,          description: "Gentle, quiet delivery." }
+      Alnilam:       { language_code: en-US, style: Firm,          description: "Direct, confident tone." }
+      Schedar:       { language_code: en-US, style: Even,          description: "Balanced, level pacing." }
+      Gacrux:        { language_code: en-US, style: Mature,        description: "Seasoned, composed voice." }
+      Pulcherrima:   { language_code: en-US, style: Forward,       description: "Expressive, forward projection." }
+      Achird:        { language_code: en-US, style: Friendly,      description: "Warm, friendly tone." }
+      Zubenelgenubi: { language_code: en-US, style: Casual,        description: "Casual, offhand delivery." }
+      Vindemiatrix:  { language_code: en-US, style: Gentle,        description: "Gentle, calm narration." }
+      Sadachbia:     { language_code: en-US, style: Lively,        description: "Animated, lively delivery." }
+      Sadaltager:    { language_code: en-US, style: Knowledgeable, description: "Thoughtful, lecture-ready tone." }
+      Sulafat:       { language_code: en-US, style: Warm,          description: "Warm, inviting narration." }
     preconditions:
       - kind: env
         name: GEMINI_API_KEY
         hint: 'export GEMINI_API_KEY="your-key-here" (get one at https://aistudio.google.com/apikey)'
 
-  # ── Google Cloud Chirp 3 HD (cloud, character-billed) ─────────────
+  # ── Google Cloud Chirp 3 HD (cloud, character-billed) ──────────────
   gcloud:
     label: Google Cloud Chirp 3 HD
     deployment: cloud-api
     auth: gcloud-oauth
-    # No audio-tags: Chirp3 ingests plain input.text and cannot interpret
-    # bracket tags — optimizing would waste spend AND degrade audio. Optimizer
-    # is skipped under this engine.
     capabilities: []
+    ui_features: []
     default_model: default
     models:
       default: null
     endpoint: https://texttospeech.googleapis.com/v1/text:synthesize
-    # Chirp3 returns LINEAR16 base64 → decoded straight to WAV (no transcode).
     output_format: linear16
     needs_transcode: false
-    # Voices are addressed as en-US-Chirp3-HD-<name>; the adapter prepends this
-    # prefix to the realization voice id when not already present.
     voice_prefix: en-US-Chirp3-HD-
     default_language_code: en-US
-    # gcloud bills by character; the adapter writes `<charcount>,0` to the
-    # .tokens sidecar as a billing proxy.
     billing_unit: characters
     max_in_flight: 3
-    # Used for the X-Goog-User-Project header when `gcloud config get-value
-    # project` returns nothing. This is a real, baked-in fallback value.
     project_fallback: g-drive-474022
+    default_voice: en-US-Chirp3-HD-Puck
     default_persona: puck
+    native_voices:
+      en-US-Chirp3-HD-Puck:       { name: "Puck (Chirp3 HD)",       language_code: en-US, style: Upbeat,      description: "Google Cloud Chirp 3 HD Puck." }
+      en-US-Chirp3-HD-Zephyr:     { name: "Zephyr (Chirp3 HD)",     language_code: en-US, style: Bright,      description: "Google Cloud Chirp 3 HD Zephyr." }
+      en-US-Chirp3-HD-Charon:     { name: "Charon (Chirp3 HD)",     language_code: en-US, style: Informative, description: "Google Cloud Chirp 3 HD Charon." }
+      en-US-Chirp3-HD-Kore:       { name: "Kore (Chirp3 HD)",       language_code: en-US, style: Firm,        description: "Google Cloud Chirp 3 HD Kore." }
+      en-US-Chirp3-HD-Fenrir:     { name: "Fenrir (Chirp3 HD)",     language_code: en-US, style: Excitable,   description: "Google Cloud Chirp 3 HD Fenrir." }
+      en-US-Chirp3-HD-Leda:       { name: "Leda (Chirp3 HD)",       language_code: en-US, style: Youthful,    description: "Google Cloud Chirp 3 HD Leda." }
+      en-US-Chirp3-HD-Orus:       { name: "Orus (Chirp3 HD)",       language_code: en-US, style: Firm,        description: "Google Cloud Chirp 3 HD Orus." }
+      en-US-Chirp3-HD-Aoede:      { name: "Aoede (Chirp3 HD)",      language_code: en-US, style: Breezy,      description: "Google Cloud Chirp 3 HD Aoede." }
+      en-US-Chirp3-HD-Callirrhoe: { name: "Callirrhoe (Chirp3 HD)", language_code: en-US, style: Easy-going,  description: "Google Cloud Chirp 3 HD Callirrhoe." }
+      en-US-Chirp3-HD-Sulafat:    { name: "Sulafat (Chirp3 HD)",    language_code: en-US, style: Warm,        description: "Google Cloud Chirp 3 HD Sulafat." }
     preconditions:
       - kind: binary
         name: gcloud
@@ -107,122 +365,14 @@ engines:
         name: gcloud-access-token
         hint: 'run: gcloud auth application-default login'
 
-  # ── Kokoro Local (offline, no billing) ────────────────────────────
-  kokoro:
-    label: Kokoro Local
-    deployment: offline-local
-    auth: none
-    # No audio-tags: optimizer skipped → genuinely offline by default
-    # (no GEMINI_API_KEY required for a bare kokoro run).
-    capabilities: []
-    default_model: onnx
-    models:
-      onnx: kokoro-v1.0.onnx
-      voices_bin: voices-v1.0.bin
-    # Local model files; auto-downloaded into `dir` from `download_base` on first
-    # use (a network fetch — surfaced explicitly per Harold's no-silent-download rule).
-    model:
-      onnx: kokoro-v1.0.onnx
-      voices_bin: voices-v1.0.bin
-      dir: ~/.config/speak/models
-      download_base: https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/
-    endpoint: null
-    # Kokoro writes WAV directly via soundfile.
-    output_format: wav
-    needs_transcode: false
-    voice_prefix: null
-    default_language_code: en-us
-    billing_unit: none
-    # Serial: local CPU/GPU-bound, one synthesis at a time.
-    max_in_flight: 1
-    default_persona: puck
-    # Native voice → locale map. The adapter looks up language_code FROM THIS
-    # DATA, never by inspecting the bf_/bm_ string prefix. en-gb voices are the
-    # British (b*) set; en-us are the American (a*) set.
-    native_voices:
-      # American Female
-      af_alloy:     { language_code: en-us }
-      af_aoede:     { language_code: en-us }
-      af_bella:     { language_code: en-us }
-      af_heart:     { language_code: en-us }
-      af_jessica:   { language_code: en-us }
-      af_kore:      { language_code: en-us }
-      af_nicole:    { language_code: en-us }
-      af_nova:      { language_code: en-us }
-      af_river:     { language_code: en-us }
-      af_sarah:     { language_code: en-us }
-      af_sky:       { language_code: en-us }
-      # American Male
-      am_adam:      { language_code: en-us }
-      am_echo:      { language_code: en-us }
-      am_eric:      { language_code: en-us }
-      am_fenrir:    { language_code: en-us }
-      am_liam:      { language_code: en-us }
-      am_michael:   { language_code: en-us }
-      am_onyx:      { language_code: en-us }
-      am_puck:      { language_code: en-us }
-      am_santa:     { language_code: en-us }
-      # British Female
-      bf_alice:     { language_code: en-gb }
-      bf_emma:      { language_code: en-gb }
-      bf_isabella:  { language_code: en-gb }
-      bf_lily:      { language_code: en-gb }
-      # British Male
-      bm_daniel:    { language_code: en-gb }
-      bm_fable:     { language_code: en-gb }
-      bm_george:    { language_code: en-gb }
-      bm_lewis:     { language_code: en-gb }
-      # International
-      ef_dora:      { language_code: es }
-      em_alex:      { language_code: es }
-      em_santa:     { language_code: es }
-      ff_siwis:     { language_code: fr-fr }
-      hf_alpha:     { language_code: hi }
-      hf_beta:      { language_code: hi }
-      hm_omega:     { language_code: hi }
-      hm_psi:       { language_code: hi }
-      if_sara:      { language_code: it }
-      im_nicola:    { language_code: it }
-      jf_alpha:     { language_code: ja }
-      jf_gongitsune: { language_code: ja }
-      jf_nezumi:    { language_code: ja }
-      jf_tebukuro:  { language_code: ja }
-      jm_kumo:      { language_code: ja }
-      pf_dora:      { language_code: pt-br }
-      pm_alex:      { language_code: pt-br }
-      pm_santa:     { language_code: pt-br }
-      zf_xiaobei:   { language_code: cmn }
-      zf_xiaoni:    { language_code: cmn }
-      zf_xiaoxiao:  { language_code: cmn }
-      zf_xiaoyi:    { language_code: cmn }
-      zm_yunjian:   { language_code: cmn }
-      zm_yunxi:     { language_code: cmn }
-      zm_yunxia:    { language_code: cmn }
-      zm_yunyang:   { language_code: cmn }
-    preconditions:
-      - kind: binary
-        name: python3
-        hint: 'python3 is required to run the kokoro adapter'
-      - kind: python-module
-        name: kokoro_onnx
-        hint: 'pip3 install kokoro-onnx soundfile'
-      - kind: binary
-        name: espeak-ng
-        hint: 'macOS: brew install espeak-ng  |  Pop!_OS/Debian: sudo apt install espeak-ng'
-      - kind: model-file
-        name: kokoro-v1.0.onnx
-        hint: 'auto-downloaded into ~/.config/speak/models on first use'
-      - kind: model-file
-        name: voices-v1.0.bin
-        hint: 'auto-downloaded into ~/.config/speak/models on first use'
-
-  # ── Suno Bark (local neural audio generator) ──────────────────────
+  # ── Suno Bark (local neural audio generator) ───────────────────────
   bark:
     label: Suno Bark
     deployment: offline-local
     auth: none
-    # Bark natively generates prosody from bracketed audio tags
     capabilities:
+      - audio-tags
+    ui_features:
       - audio-tags
     default_model: default
     models:
@@ -235,28 +385,20 @@ engines:
     default_language_code: en-US
     billing_unit: none
     max_in_flight: 1
+    default_voice: v2/en_speaker_6
     default_persona: puck
     native_voices:
-      v2/en_speaker_0: { language_code: en-US }
-      v2/en_speaker_1: { language_code: en-US }
-      v2/en_speaker_2: { language_code: en-US }
-      v2/en_speaker_3: { language_code: en-US }
-      v2/en_speaker_4: { language_code: en-US }
-      v2/en_speaker_5: { language_code: en-US }
-      v2/en_speaker_6: { language_code: en-US }
-      v2/en_speaker_7: { language_code: en-US }
-      v2/en_speaker_8: { language_code: en-US }
-      v2/en_speaker_9: { language_code: en-US }
+      v2/en_speaker_0: { name: "EN Speaker 0", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 0." }
+      v2/en_speaker_1: { name: "EN Speaker 1", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 1." }
+      v2/en_speaker_2: { name: "EN Speaker 2", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 2." }
+      v2/en_speaker_3: { name: "EN Speaker 3", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 3." }
+      v2/en_speaker_4: { name: "EN Speaker 4", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 4." }
+      v2/en_speaker_5: { name: "EN Speaker 5", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 5." }
+      v2/en_speaker_6: { name: "EN Speaker 6", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 6 (upbeat)." }
+      v2/en_speaker_7: { name: "EN Speaker 7", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 7." }
+      v2/en_speaker_8: { name: "EN Speaker 8", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 8." }
+      v2/en_speaker_9: { name: "EN Speaker 9", language_code: en-US, style: Bark Preset, description: "Suno Bark English speaker preset 9." }
     preconditions:
       - kind: binary
         name: python3
         hint: 'python3 is required to run the bark adapter'
-      - kind: python-module
-        name: transformers
-        hint: 'pip3 install transformers torch soundfile scipy'
-      - kind: python-module
-        name: torch
-        hint: 'pip3 install torch'
-      - kind: python-module
-        name: soundfile
-        hint: 'pip3 install soundfile'

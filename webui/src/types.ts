@@ -2,6 +2,31 @@ export type EmphasisMode = "bold" | "underline" | "both" | "inverse";
 export type ViewMode = "scroll" | "window";
 export type QueueFilter = "all" | "unplayed" | "played";
 export type PlaybackTarget = "browser" | "host";
+export type VoiceFilterMode = "all" | "favorites" | "custom";
+
+export interface CustomVoiceSpec {
+  base?: string;
+  speed?: number;
+  prefix?: string;
+  ref_wav?: string;
+  ref_text?: string;
+}
+
+export interface SpeakVoice {
+  id: string;
+  name: string;
+  engine: string;
+  language_code: string;
+  style: string;
+  description: string;
+  is_favorite: boolean;
+  is_custom: boolean;
+  is_default?: boolean;
+  glyph: string;
+  ansi_color: number;
+  hex_color: string;
+  custom_spec?: CustomVoiceSpec;
+}
 
 export interface RealizationDetail {
   voice?: string;
@@ -19,6 +44,8 @@ export interface SpeakPersona {
   hex_color: string;
   realizations: string[];
   realization_details: Record<string, RealizationDetail>;
+  is_favorite?: boolean;
+  is_custom?: boolean;
 }
 
 export interface SpeakEngine {
@@ -26,13 +53,37 @@ export interface SpeakEngine {
   label: string;
   deployment: string;
   capabilities: string[];
+  ui_features?: string[];
   models: string[];
-  default_persona: string;
+  default_voice: string;
+  declared_default_voice?: string;
+  default_persona?: string;
+  status?: string;
+  resident?: boolean;
+  download_pct?: number | null;
+  sample_rate?: number;
+  voice_count?: number;
+  favorite_count?: number;
+  custom_count?: number;
+}
+
+export interface CustomVoiceSaveInput {
+  name: string;
+  engine: string;
+  base?: string;
+  speed?: number;
+  prefix?: string;
+  ref_queue_id?: string;
+  ref_wav?: string;
+  ref_text?: string;
+  description?: string;
 }
 
 export interface SpeakSchema {
   cli_path: string;
   user_config: Record<string, string>;
+  tts_url?: string;
+  remote_host?: string;
   help: {
     raw_help: string;
     subcommands: { signature: string; description: string }[];
@@ -40,6 +91,9 @@ export interface SpeakSchema {
     audio_tags: string[];
   };
   engines: SpeakEngine[];
+  voices_by_engine?: Record<string, SpeakVoice[]>;
+  favorites?: Record<string, string[]>;
+  custom_voices?: Record<string, unknown>;
   personas: SpeakPersona[];
   highlights: string[];
   emphasis_styles: EmphasisMode[];
